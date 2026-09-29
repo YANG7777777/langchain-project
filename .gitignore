@@ -57,6 +57,9 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+.env
+.env.*
+!.env.example
 
 # IDE
 .idea/
@@ -70,3 +73,8 @@ venv.bak/
 # Project specific
 *.png
 /logs/
+.mypy_cache/
+
+# RSA 私钥勿入库；公钥可保留便于前端联调
+app/utils/rsa_private_key.pem
+

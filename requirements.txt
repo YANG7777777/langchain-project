@@ -1,5 +1,4 @@
 langchain~=1.2.0
-dotenv~=0.9.9
 python-dotenv~=1.2.1
 langchain-openai~=1.1.6
 langchain-core~=1.2.6
@@ -8,6 +7,8 @@ uvicorn~=0.40.0
 pydantic~=2.12.5
 sqlalchemy~=2.0.0
 pymysql~=1.1.0
-email-validator~=2.0.0
-passlib==1.7.4
+bcrypt~=5.0.0
 pyjwt~=2.8.0
+rsa~=4.9
+# 可选：装了则员工用户名用拼音生成，没装退化成 emp{员工ID}
+pypinyin~=0.55.0

@@ -1,35 +1,55 @@
-from fastapi import APIRouter, Depends
 from typing import Optional
+
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
-from app.dependencies.database import get_db
 from sqlalchemy import text
-from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.constants import PAGE_SIZE_MAX
+from app.dependencies.database import get_db
+from app.utils.response import fail, fail_internal, ok
 
 router = APIRouter(tags=["Roles"])
 
 
-class RoleResponse(BaseModel):
-    status: str = Field("ok", description="状态")
-    message: str = Field(..., description="状态描述")
-    data: Optional[dict] = Field(None, description="角色数据")
-
-
-class RoleListResponse(BaseModel):
-    status: str = Field("ok", description="状态")
-    message: str = Field(..., description="状态描述")
-    data: Optional[dict] = Field(None, description="角色列表")
-
-
 class RoleAddRequest(BaseModel):
     role_name: str = Field(..., min_length=1, max_length=50, description="角色名称")
-    role_code: Optional[int] = Field(None, description="角色代码")
-    role_id: Optional[int] = Field(None, description="父角色ID，关联角色表")
+    # role_code 是 users.role 的关联键，必须唯一
+    role_code: int = Field(..., ge=0, description="角色代码，users.role 关联该字段")
+    role_id: Optional[int] = Field(None, ge=1, description="父角色ID，关联角色表")
 
 
 class RoleUpdateRequest(BaseModel):
     role_name: Optional[str] = Field(None, min_length=1, max_length=50, description="角色名称")
-    role_id: Optional[int] = Field(None, description="父角色ID，关联角色表")
+    role_id: Optional[int] = Field(None, ge=1, description="父角色ID，关联角色表")
+
+
+ROLE_COLUMNS = """
+    id, role_name, role_code, role_id, creator_id, updater_id,
+    DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as created_at,
+    DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
+"""
+
+
+def _row_to_role(record) -> dict:
+    return {
+        "id": record.id,
+        "role_name": record.role_name,
+        "role_code": record.role_code,
+        "role_id": record.role_id,
+        "creator_id": record.creator_id,
+        "updater_id": record.updater_id,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+    }
+
+
+def _fetch_role(db: Session, role_id: int) -> Optional[dict]:
+    record = db.execute(
+        text(f"SELECT {ROLE_COLUMNS} FROM roles WHERE id = :id LIMIT 1"), {"id": role_id}
+    ).fetchone()
+    return _row_to_role(record) if record else None
 
 
 # 获取所有角色
@@ -37,122 +57,49 @@ class RoleUpdateRequest(BaseModel):
 async def roles_all(
     id: Optional[int] = None,
     role_name: Optional[str] = None,
-    db: Session = Depends(get_db)
+    limit: int = Query(PAGE_SIZE_MAX, ge=1, le=PAGE_SIZE_MAX),
+    db: Session = Depends(get_db),
 ):
     try:
         where_clauses = []
-        params = {}
+        params: dict = {}
 
         if id is not None:
             where_clauses.append("id = :id")
             params["id"] = id
-
-        if role_name is not None:
+        if role_name:
             where_clauses.append("role_name LIKE :role_name")
             params["role_name"] = f"%{role_name}%"
 
-        where_sql = ""
-        if where_clauses:
-            where_sql = " WHERE " + " AND ".join(where_clauses)
+        where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        params["limit"] = limit
 
-        result = db.execute(
-            text(f"""
-                SELECT id, role_name, role_code, role_id, creator_id, updater_id,
-                       DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as created_at,
-                       DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
-                FROM roles
-                {where_sql}
-                ORDER BY role_code ASC
-            """),
-            params
-        )
-        records = result.fetchall()
+        records = db.execute(
+            text(f"SELECT {ROLE_COLUMNS} FROM roles {where_sql} ORDER BY role_code ASC LIMIT :limit"),
+            params,
+        ).fetchall()
 
-        role_list = []
-        for record in records:
-            role_list.append({
-                "id": record.id,
-                "role_name": record.role_name,
-                "role_code": record.role_code,
-                "role_id": record.role_id,
-                "creator_id": record.creator_id,
-                "updater_id": record.updater_id,
-                "created_at": record.created_at,
-                "updated_at": record.updated_at
-            })
-
-        return {
-            "status": "ok",
-            "message": "All roles retrieved successfully",
-            "data": role_list
-        }
+        # 角色数量有限，保持返回数组的既有形状不变
+        return ok([_row_to_role(r) for r in records], "查询角色列表成功")
 
     except SQLAlchemyError as e:
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询角色列表")
     except Exception as e:
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询角色列表")
 
 
 # 获取角色详情
 @router.get("/roles/detail/{id}")
-async def roles_detail(
-    id: int,
-    db: Session = Depends(get_db)
-):
+async def roles_detail(id: int, db: Session = Depends(get_db)):
     try:
-        result = db.execute(
-            text("""
-                SELECT id, role_name, role_code, role_id, creator_id, updater_id,
-                       DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as created_at,
-                       DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
-                FROM roles WHERE id = :id LIMIT 1
-            """),
-            {"id": id}
-        )
-        record = result.fetchone()
-
-        if record is None:
-            return {
-                "status": "ok",
-                "message": "Role not found",
-                "data": None
-            }
-
-        return {
-            "status": "ok",
-            "message": "Role retrieved successfully",
-            "data": {
-                "id": record.id,
-                "role_name": record.role_name,
-                "role_code": record.role_code,
-                "role_id": record.role_id,
-                "creator_id": record.creator_id,
-                "updater_id": record.updater_id,
-                "created_at": record.created_at,
-                "updated_at": record.updated_at
-            }
-        }
-
+        role = _fetch_role(db, id)
+        if role is None:
+            return fail("角色不存在")
+        return ok(role, "查询角色详情成功")
     except SQLAlchemyError as e:
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询角色详情")
     except Exception as e:
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询角色详情")
 
 
 # 新增角色
@@ -160,70 +107,51 @@ async def roles_detail(
 async def roles_add(
     request: RoleAddRequest,
     creator_id: Optional[int] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     try:
-        from datetime import datetime
-        current_time = datetime.now()
+        # role_code 决定了 users.role 能匹配到哪个角色，重复会让整个权限体系错乱
+        for column, value, label in (
+            ("role_code", request.role_code, "角色代码"),
+            ("role_name", request.role_name, "角色名称"),
+        ):
+            exists = db.execute(
+                text(f"SELECT id FROM roles WHERE {column} = :value LIMIT 1"), {"value": value}
+            ).fetchone()
+            if exists:
+                return fail(f"{label} {value} 已存在")
 
-        check_result = db.execute(text("SELECT MAX(id) as max_id FROM roles"))
-        max_id = check_result.fetchone().max_id or 0
-        new_id = max_id + 1
+        if request.role_id is not None and _fetch_role(db, request.role_id) is None:
+            return fail(f"父角色（roles.id={request.role_id}）不存在")
 
-        role_code = request.role_code if request.role_code is not None else new_id
-        role_id = request.role_id
-
-        updater_id = creator_id + 1 if creator_id is not None else None
-
-        sql = text("""
-            INSERT INTO roles (id, role_name, role_code, role_id, creator_id, updater_id, created_at, updated_at)
-            VALUES (:id, :role_name, :role_code, :role_id, :creator_id, :updater_id, :created_at, :updated_at)
-        """)
-
-        result = db.execute(sql, {
-            "id": new_id,
-            "role_name": request.role_name,
-            "role_code": role_code,
-            "role_id": role_id,
-            "creator_id": creator_id,
-            "updater_id": updater_id,
-            "created_at": current_time,
-            "updated_at": current_time
-        })
+        # id 交给 AUTO_INCREMENT，原先手工算 MAX(id)+1 并发下会主键冲突
+        result = db.execute(
+            text(
+                """
+                INSERT INTO roles (role_name, role_code, role_id, creator_id, updater_id,
+                                   created_at, updated_at)
+                VALUES (:role_name, :role_code, :role_id, :creator_id, :updater_id, NOW(), NOW())
+                """
+            ),
+            {
+                "role_name": request.role_name,
+                "role_code": request.role_code,
+                "role_id": request.role_id,
+                "creator_id": creator_id,
+                # 原先写的是 creator_id + 1
+                "updater_id": creator_id,
+            },
+        )
         db.commit()
 
-        created_at_str = current_time.strftime("%Y-%m-%d %H:%M:%S")
-        updated_at_str = current_time.strftime("%Y-%m-%d %H:%M:%S")
-
-        return {
-            "status": "ok",
-            "message": "Role added successfully",
-            "data": {
-                "id": new_id,
-                "role_name": request.role_name,
-                "role_code": role_code,
-                "role_id": role_id,
-                "creator_id": creator_id,
-                "updater_id": updater_id,
-                "created_at": created_at_str,
-                "updated_at": updated_at_str
-            }
-        }
+        return ok(_fetch_role(db, result.lastrowid), "新增角色成功")
 
     except SQLAlchemyError as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "新增角色")
     except Exception as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "新增角色")
 
 
 # 修改角色
@@ -232,125 +160,81 @@ async def roles_update(
     id: int,
     request: RoleUpdateRequest,
     updater_id: Optional[int] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     try:
-        from datetime import datetime
-        current_time = datetime.now()
+        if _fetch_role(db, id) is None:
+            return fail("角色不存在")
 
-        update_data = {
-            "role_name": request.role_name,
-            "role_id": request.role_id,
-            "updater_id": updater_id,
-            "updated_at": current_time,
-            "id": id
-        }
+        updates: dict = {}
+        if request.role_name is not None:
+            conflict = db.execute(
+                text("SELECT id FROM roles WHERE role_name = :role_name AND id != :id LIMIT 1"),
+                {"role_name": request.role_name, "id": id},
+            ).fetchone()
+            if conflict:
+                return fail(f"角色名称 {request.role_name} 已存在")
+            updates["role_name"] = request.role_name
 
-        set_clauses = []
-        values = {}
-        for key, value in update_data.items():
-            if value is not None and key != "id":
-                set_clauses.append(f"{key} = :{key}")
-                values[key] = value
+        if request.role_id is not None:
+            if request.role_id == id:
+                return fail("父角色不能是自己")
+            if _fetch_role(db, request.role_id) is None:
+                return fail(f"父角色（roles.id={request.role_id}）不存在")
+            updates["role_id"] = request.role_id
 
-        if not set_clauses:
-            return {
-                "status": "ok",
-                "message": "No data to update",
-                "data": None
-            }
+        if not updates:
+            return fail("没有需要更新的字段")
 
-        values["id"] = id
-        set_str = ", ".join(set_clauses)
-        sql = f"UPDATE roles SET {set_str} WHERE id = :id"
-
-        result = db.execute(text(sql), values)
+        updates["updater_id"] = updater_id
+        set_sql = ", ".join(f"{field} = :{field}" for field in updates)
+        db.execute(
+            text(f"UPDATE roles SET {set_sql}, updated_at = NOW() WHERE id = :id"),
+            {**updates, "id": id},
+        )
         db.commit()
 
-        if result.rowcount == 0:
-            return {
-                "status": "ok",
-                "message": "Role not found",
-                "data": None
-            }
-
-        updated_at_str = current_time.strftime("%Y-%m-%d %H:%M:%S")
-
-        select_result = db.execute(
-            text("""
-                SELECT id, role_name, role_code, role_id, creator_id, updater_id,
-                       DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as created_at
-                FROM roles WHERE id = :id LIMIT 1
-            """),
-            {"id": id}
-        )
-        record = select_result.fetchone()
-
-        return {
-            "status": "ok",
-            "message": "Role updated successfully",
-            "data": {
-                "id": record.id,
-                "role_name": record.role_name,
-                "role_code": record.role_code,
-                "role_id": record.role_id,
-                "creator_id": record.creator_id,
-                "updater_id": updater_id,
-                "created_at": record.created_at,
-                "updated_at": updated_at_str
-            }
-        }
+        return ok(_fetch_role(db, id), "修改角色成功")
 
     except SQLAlchemyError as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "修改角色")
     except Exception as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "修改角色")
 
 
 # 删除角色
 @router.delete("/roles/delete/{id}")
-async def roles_delete(
-    id: int,
-    db: Session = Depends(get_db)
-):
+async def roles_delete(id: int, db: Session = Depends(get_db)):
     try:
-        result = db.execute(text("DELETE FROM roles WHERE id = :id"), {"id": id})
+        role = _fetch_role(db, id)
+        if role is None:
+            return fail("角色不存在")
+
+        # 删掉还有人在用的角色，会让这些账号的角色名查不出来
+        in_use = db.execute(
+            text("SELECT COUNT(*) as count FROM users WHERE role = :role_code"),
+            {"role_code": role["role_code"]},
+        ).fetchone().count
+        if in_use:
+            return fail(f"该角色下还有 {in_use} 个账号，请先调整这些账号的角色")
+
+        children = db.execute(
+            text("SELECT COUNT(*) as count FROM roles WHERE role_id = :id"), {"id": id}
+        ).fetchone().count
+        if children:
+            return fail(f"该角色下还有 {children} 个子角色，请先处理子角色")
+
+        # 菜单授权记录由外键 ON DELETE CASCADE 级联清理
+        db.execute(text("DELETE FROM roles WHERE id = :id"), {"id": id})
         db.commit()
 
-        if result.rowcount == 0:
-            return {
-                "status": "ok",
-                "message": "Role not found",
-                "data": None
-            }
-
-        return {
-            "status": "ok",
-            "message": "Role deleted successfully",
-            "data": {"id": id}
-        }
+        return ok({"id": id}, "删除角色成功")
 
     except SQLAlchemyError as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "删除角色")
     except Exception as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "删除角色")

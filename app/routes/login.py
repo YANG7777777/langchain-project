@@ -1,147 +1,87 @@
-from fastapi import APIRouter, Depends, Request
-from app.dependencies.database import get_db
-from sqlalchemy import text
-from app.schemas.models import UserResponse, UserLoginRequest
-from sqlalchemy.orm import Session
-from sqlalchemy.exc import SQLAlchemyError
+from typing import Optional
+
 import bcrypt
-import sys
-print(f"Login.py: Python version: {sys.version}")
-print(f"Login.py: Python path: {sys.path}")
+from fastapi import APIRouter, Depends, Request
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
-# 尝试导入 jwt 模块
-print("Login.py: Attempting to import jwt module...")
-try:
-    import jwt
-    print(f"Login.py: jwt module imported successfully: {jwt}")
-    print(f"Login.py: jwt module attributes: {dir(jwt)}")
-    print(f"Login.py: Has encode attribute: {'encode' in dir(jwt)}")
-except Exception as e:
-    print(f"Login.py: Error importing jwt: {e}")
-
-import datetime
-from typing import Optional, Dict
-from app.utils.crypto import rsa_decrypt, get_public_key_string
-
-# JWT配置
-SECRET_KEY = "your-secret-key-change-this-in-production"
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 30
-
-def create_access_token(data: Dict[str, str], expires_delta: Optional[datetime.timedelta] = None) -> str:
-    print("Login.py: create_access_token called")
-    to_encode = data.copy()
-    if expires_delta:
-        expire = datetime.datetime.utcnow() + expires_delta
-    else:
-        expire = datetime.datetime.utcnow() + datetime.timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire})
-    print(f"Login.py: Data to encode: {to_encode}")
-    try:
-        encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
-        print(f"Login.py: Token generated successfully: {encoded_jwt}")
-        return encoded_jwt
-    except Exception as e:
-        print(f"Login.py: Error generating token: {e}")
-        raise
+from app.constants import EMPLOYEE_RESIGNED, get_role_name
+from app.dependencies.database import get_db
+from app.schemas.models import UserLoginRequest, UserResponse
+from app.utils.crypto import get_public_key_string, rsa_decrypt
+from app.utils.jwt_utils import create_access_token
+from app.utils.response import fail_internal
 
 router = APIRouter(tags=["Login"])
-
-ROLE_MAP = {
-    0: "超管",
-    1: "管理员",
-    2: "用户"
-}
-
-def get_role_name(code: int) -> str:
-    return ROLE_MAP.get(code, "用户")
 
 
 # 获取RSA公钥
 @router.get("/login/public-key", response_model=dict)
 async def get_rsa_public_key():
     try:
-        public_key = get_public_key_string()
         return {
             "status": "ok",
             "message": "获取公钥成功",
-            "public_key": public_key
+            "public_key": get_public_key_string(),
         }
     except Exception as e:
-        return {
-            "status": "error",
-            "message": f"获取公钥失败: {str(e)}",
-            "public_key": None
-        }
+        result = fail_internal(e, "获取公钥")
+        return {"status": "error", "message": result["message"], "public_key": None}
+
+
+def _verify_password(raw_password: str, stored_hash: Optional[str]) -> bool:
+    if not stored_hash:
+        return False
+    try:
+        # bcrypt 上限是 72 字节而不是 72 字符
+        return bcrypt.checkpw(raw_password.encode("utf-8")[:72], stored_hash.encode("utf-8"))
+    except ValueError:
+        # 库里存的不是合法的 bcrypt 哈希（例如历史遗留的明文密码）
+        return False
 
 
 # 用户登录
 @router.post("/login", response_model=UserResponse)
-async def login(
-    request: UserLoginRequest,
-    db: Session = Depends(get_db)
-):
-    print("Login.py: Login request received")
-    print(f"Login.py: Username: {request.username}")
-    print(f"Login.py: Password: {request.password[:50]}...")
-
+async def login(request: UserLoginRequest, db: Session = Depends(get_db)):
     try:
-        print("Login.py: Querying user from database...")
-        result = db.execute(
-            text("SELECT id, username, password, email, role FROM users WHERE username = :username LIMIT 1"),
-            {"username": request.username}
-        )
-        record = result.fetchone()
+        record = db.execute(
+            text(
+                "SELECT id, username, password, email, role FROM users "
+                "WHERE username = :username LIMIT 1"
+            ),
+            {"username": request.username},
+        ).fetchone()
 
-        print(f"Login.py: User record: {record}")
-        if record is None:
-            print("Login.py: User not found")
-            return UserResponse(
-                status="error",
-                message="用户名或密码错误1",
-                data=None
-            )
-
-        print(f"Login.py: User found: {record.username}")
-        print(f"Login.py: Stored password: {record.password}")
-
-        # 解密密码
-        print("Login.py: Decrypting password...")
         try:
-            decrypted_password = rsa_decrypt(request.password)
-            print(f"Login.py: Decrypted password: {decrypted_password}")
-        except Exception as e:
-            print(f"Login.py: Decryption failed, using plain password: {e}")
-            decrypted_password = request.password
+            password = rsa_decrypt(request.password)
+        except Exception:
+            # 前端未加密时按明文处理（兼容旧调用方）
+            password = request.password
 
-        # 验证密码（bcrypt最大支持72字节，超过部分会被截断）
-        print("Login.py: Verifying password...")
-        truncated_password = decrypted_password[:72]
-        print(f"Login.py: Truncated password: {truncated_password}")
+        # 用户不存在和密码错误返回同一句文案，避免被用来枚举用户名
+        if record is None or not _verify_password(password, record.password):
+            return UserResponse(status="error", message="用户名或密码错误", data=None)
 
-        is_valid = bcrypt.checkpw(truncated_password.encode('utf-8'), record.password.encode('utf-8'))
-        print(f"Login.py: Password validation result: {is_valid}")
-
-        if not is_valid:
-            print("Login.py: Password validation failed")
+        # 关联员工已离职则禁止登录（users 暂无 is_active 列，用员工状态兜底）
+        employee = db.execute(
+            text(
+                "SELECT id, name, status FROM employees WHERE user_id = :user_id LIMIT 1"
+            ),
+            {"user_id": record.id},
+        ).fetchone()
+        if employee is not None and employee.status == EMPLOYEE_RESIGNED:
             return UserResponse(
                 status="error",
-                message="用户名或密码错误2",
-                data=None
+                message="账号已停用（员工已离职），如需恢复请联系管理员",
+                data=None,
             )
 
-        # 登录成功，生成JWT Token
-        print("Login.py: Generating JWT token...")
         access_token = create_access_token(
             data={"sub": record.username, "user_id": str(record.id), "role": str(record.role)}
         )
 
-        print(f"Login.py: Token generated: {access_token}")
-
-        role_name = get_role_name(record.role) if record.role is not None else "用户"
-
-        # 返回用户信息和Token
-        print("Login.py: Returning success response")
+        # employee_id 给前端区分「账号 id」与「员工档案 id」，避免请假审批等场景混用
         return UserResponse(
             status="ok",
             message="登录成功",
@@ -151,42 +91,25 @@ async def login(
                     "username": record.username,
                     "email": record.email,
                     "role": record.role,
-                    "role_name": role_name
+                    "role_name": get_role_name(record.role),
+                    "employee_id": employee.id if employee is not None else None,
+                    "employee_name": employee.name if employee is not None else None,
                 },
-                "token": access_token
-            }
+                "token": access_token,
+            },
         )
 
     except SQLAlchemyError as e:
-        print(f"Login.py: Database error: {e}")
-        return UserResponse(
-            status="error",
-            message=f"数据库查询失败: {str(e)}"
-        )
+        result = fail_internal(e, "登录")
+        return UserResponse(status="error", message=result["message"], data=None)
     except Exception as e:
-        print(f"Login.py: General error: {e}")
-        import traceback
-        traceback.print_exc()
-        return UserResponse(
-            status="error",
-            message=f"登录失败: {str(e)}"
-        )
+        result = fail_internal(e, "登录")
+        return UserResponse(status="error", message=result["message"], data=None)
+
 
 # 用户退出登录
 @router.post("/logout")
 async def logout(request: Request):
-    try:
-        print("Login.py: Logout request received")
-
-        return {
-            "status": "ok",
-            "message": "退出登录成功",
-            "data": None
-        }
-    except Exception as e:
-        print(f"Login.py: Logout error: {e}")
-        return {
-            "status": "error",
-            "message": f"退出登录失败: {str(e)}",
-            "data": None
-        }
+    # Token 是无状态 JWT，服务端没有可失效的会话，这里只是给前端一个清理本地
+    # 存储的时机
+    return {"status": "ok", "message": "退出登录成功", "data": None}

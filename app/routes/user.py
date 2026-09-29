@@ -1,400 +1,277 @@
-from fastapi import APIRouter, Depends
 from typing import Optional
-from app.dependencies.database import get_db
+
+import bcrypt
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import text
-from app.schemas.models import UserResponse, UserListResponse, UserAddRequest, UserUpdateRequest
-from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.constants import (
+    PAGE_SIZE_DEFAULT,
+    PAGE_SIZE_MAX,
+    ROLE_SUPER_ADMIN,
+    get_role_name,
+)
+from app.dependencies.database import get_db
+from app.schemas.models import UserAddRequest, UserUpdateRequest
+from app.utils.response import fail, fail_internal, ok, page
 
 router = APIRouter(tags=["Users"])
 
-ROLE_MAP = {
-    0: "超管",
-    1: "管理员",
-    2: "员工"
-}
+USER_COLUMNS = """
+    u.id, u.username, u.email, u.role,
+    e.id as employee_id, e.name as employee_name,
+    DATE_FORMAT(u.created_at, '%Y-%m-%d %H:%i:%s') as created_at,
+    DATE_FORMAT(u.updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
+"""
 
-def get_role_name(code: int) -> str:
-    return ROLE_MAP.get(code, "员工")
+USER_JOINS = """
+    FROM users u
+    LEFT JOIN employees e ON e.user_id = u.id
+"""
+
+
+def _row_to_user(record) -> dict:
+    return {
+        "id": record.id,
+        "username": record.username,
+        "email": record.email,
+        "role": record.role,
+        "role_name": get_role_name(record.role),
+        "employee_id": record.employee_id,
+        "employee_name": record.employee_name,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+    }
+
+
+def _fetch_user(db: Session, user_id: int) -> Optional[dict]:
+    record = db.execute(
+        text(f"SELECT {USER_COLUMNS} {USER_JOINS} WHERE u.id = :id LIMIT 1"), {"id": user_id}
+    ).fetchone()
+    return _row_to_user(record) if record else None
+
+
+def _hash_password(raw: str) -> str:
+    # bcrypt 上限是 72 字节而不是 72 字符，中文密码按字符截断会超限报错
+    return bcrypt.hashpw(raw.encode("utf-8")[:72], bcrypt.gensalt()).decode("utf-8")
 
 
 # 获取用户详情
 @router.get("/users/detail/{id}")
-async def users_detail(
-    id: int,
-    db: Session = Depends(get_db)
-):
+async def users_detail(id: int, db: Session = Depends(get_db)):
     try:
-        result = db.execute(
-            text("""
-                SELECT id, username, email, role,
-                       DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as created_at,
-                       DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
-                FROM users WHERE id = :id LIMIT 1
-            """),
-            {"id": id}
-        )
-        record = result.fetchone()
-
-        if record is None:
-            return {
-                "status": "ok",
-                "message": "Database connected, but no record found",
-                "data": None
-            }
-
-        return {
-            "status": "ok",
-            "message": "Database connection successful",
-            "data": {
-                "id": record.id,
-                "username": record.username,
-                "email": record.email,
-                "role": record.role,
-                "role_name": get_role_name(record.role),
-                "created_at": record.created_at,
-                "updated_at": record.updated_at
-            }
-        }
-
+        user = _fetch_user(db, id)
+        if user is None:
+            return fail("用户不存在")
+        return ok(user, "查询用户详情成功")
     except SQLAlchemyError as e:
-        return UserResponse(
-            status="error",
-            message=f"Database query failed: {str(e)}"
-        )
+        return fail_internal(e, "查询用户详情")
     except Exception as e:
-        return UserResponse(
-            status="error",
-            message=f"Unexpected error: {str(e)}"
-        )
+        return fail_internal(e, "查询用户详情")
 
 
-# 获取所有用户（支持按 id 和 username 过滤，支持分页）
+# 获取所有用户（支持按 id / username / employee_name / role 过滤，分页）
 @router.get("/users/all")
 async def users_all(
-    id: Optional[str] = None,
+    id: Optional[int] = None,
     username: Optional[str] = None,
-    current: str = "1",
-    pageSize: str = "10",
-    db: Session = Depends(get_db)
+    employee_name: Optional[str] = Query(None, description="员工姓名（用户名）模糊搜索"),
+    role: Optional[int] = Query(None, ge=0),
+    page_: int = Query(1, ge=1, alias="page", description="页码"),
+    current: Optional[int] = Query(None, ge=1, description="页码（与 page 等价）"),
+    pageSize: int = Query(PAGE_SIZE_DEFAULT, ge=1, le=PAGE_SIZE_MAX, description="每页条数"),
+    db: Session = Depends(get_db),
 ):
-    print('id, username, current, pageSize: ', id, username, current, pageSize)
     try:
-        try:
-            current_int = int(current)
-            pageSize_int = int(pageSize)
-        except (ValueError, TypeError):
-            return {
-                "status": "ok",
-                "message": "Invalid pagination parameters",
-                "data": {
-                    "list": [],
-                    "total": 0,
-                    "current": 1,
-                    "pageSize": 10
-                }
-            }
+        current_page = current or page_
+        where_clauses = []
+        params: dict = {}
 
-        id_int = None
         if id is not None:
-            try:
-                id_int = int(id)
-            except (ValueError, TypeError):
-                return {
-                    "status": "ok",
-                    "message": "Invalid id parameter",
-                    "data": {
-                        "list": [],
-                        "total": 0,
-                        "current": current_int,
-                        "pageSize": pageSize_int
-                    }
-                }
+            where_clauses.append("u.id = :id")
+            params["id"] = id
+        if username:
+            where_clauses.append("u.username LIKE :username")
+            params["username"] = f"%{username}%"
+        if employee_name:
+            where_clauses.append("e.name LIKE :employee_name")
+            params["employee_name"] = f"%{employee_name}%"
+        if role is not None:
+            where_clauses.append("u.role = :role")
+            params["role"] = role
 
-        where_parts = ["WHERE 1=1"]
-        params = {}
+        where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
-        if id_int is not None:
-            where_parts.append("AND id = :id")
-            params["id"] = id_int
+        total = db.execute(
+            text(f"SELECT COUNT(*) as total {USER_JOINS} {where_sql}"), params
+        ).fetchone().total
 
-        if username is not None:
-            where_parts.append("AND username = :username")
-            params["username"] = username
+        params["limit"] = pageSize
+        params["offset"] = (current_page - 1) * pageSize
+        records = db.execute(
+            text(
+                f"SELECT {USER_COLUMNS} {USER_JOINS} {where_sql} "
+                "ORDER BY u.id ASC LIMIT :limit OFFSET :offset"
+            ),
+            params,
+        ).fetchall()
 
-        where_clause = " ".join(where_parts)
-
-        count_sql = f"SELECT COUNT(*) as total FROM users {where_clause}"
-        count_result = db.execute(text(count_sql), params)
-        total = count_result.fetchone().total
-
-        offset = (current_int - 1) * pageSize_int
-
-        data_sql = f"""
-            SELECT id, username, email, role,
-                   DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as created_at,
-                   DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
-            FROM users {where_clause}
-            LIMIT :limit OFFSET :offset
-        """
-        params["limit"] = pageSize_int
-        params["offset"] = offset
-
-        result = db.execute(text(data_sql), params)
-        records = result.fetchall()
-
-        user_list = []
-        for record in records:
-            user_list.append({
-                "id": record.id,
-                "username": record.username,
-                "email": record.email,
-                "role": record.role,
-                "role_name": get_role_name(record.role),
-                "created_at": record.created_at,
-                "updated_at": record.updated_at
-            })
-
-        return {
-            "status": "ok",
-            "message": "All users retrieved successfully",
-            "data": {
-                "list": user_list,
-                "total": total,
-                "current": current_int,
-                "pageSize": pageSize_int
-            }
-        }
+        return page(
+            [_row_to_user(r) for r in records], total, current_page, pageSize, "查询用户列表成功"
+        )
 
     except SQLAlchemyError as e:
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询用户列表")
     except Exception as e:
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询用户列表")
 
 
 # 新增用户
-@router.post("/users/add", response_model=UserResponse)
-async def users_add(
-    request: UserAddRequest,
-    db: Session = Depends(get_db)
-):
+@router.post("/users/add")
+async def users_add(request: UserAddRequest, db: Session = Depends(get_db)):
     try:
-        from datetime import datetime
-        import bcrypt
-        current_time = datetime.now()
+        # 用户名和邮箱都是唯一索引，原先只查了邮箱，用户名重复会直接抛数据库异常
+        for column, value, label in (
+            ("username", request.username, "用户名"),
+            ("email", request.email, "邮箱"),
+        ):
+            exists = db.execute(
+                text(f"SELECT id FROM users WHERE {column} = :value LIMIT 1"), {"value": value}
+            ).fetchone()
+            if exists:
+                return fail(f"{label} {value} 已存在")
 
-        if request.email:
-            check_email = db.execute(
-                text("SELECT COUNT(*) as count FROM users WHERE email = :email"),
-                {"email": request.email}
-            )
-            email_count = check_email.fetchone().count
-            if email_count > 0:
-                return UserResponse(
-                    status="error",
-                    message=f"Email {request.email} already exists",
-                    data=None
-                )
-
-        password_hash = None
-        if request.password:
-            truncated_password = request.password[:72]
-            password_hash = bcrypt.hashpw(truncated_password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-
-        role_value = request.role if request.role is not None else 2
-
-        user_data = {
-            "username": request.username,
-            "password": password_hash,
-            "email": request.email,
-            "role": role_value,
-            "created_at": current_time,
-            "updated_at": current_time
-        }
-
-        columns = []
-        values = {}
-        for key, value in user_data.items():
-            if value is not None:
-                columns.append(key)
-                values[key] = value
-
-        if not columns:
-            return UserResponse(
-                status="error",
-                message="No valid data to insert",
-                data=None
-            )
-
-        columns_str = ", ".join(columns)
-        placeholders_str = ", ".join([f":{col}" for col in columns])
-        sql = f"INSERT INTO users ({columns_str}) VALUES ({placeholders_str})"
-
-        result = db.execute(text(sql), values)
+        result = db.execute(
+            text(
+                """
+                INSERT INTO users (username, password, email, role, created_at, updated_at)
+                VALUES (:username, :password, :email, :role, NOW(), NOW())
+                """
+            ),
+            {
+                "username": request.username,
+                "password": _hash_password(request.password),
+                "email": request.email,
+                "role": request.role,
+            },
+        )
         db.commit()
 
-        created_at_str = current_time.strftime("%Y-%m-%d %H:%M:%S")
-        updated_at_str = current_time.strftime("%Y-%m-%d %H:%M:%S")
+        return ok(_fetch_user(db, result.lastrowid), "新增用户成功")
 
-        return UserResponse(
-            status="ok",
-            message="User added successfully",
-            data={
-                "id": result.lastrowid,
-                "username": request.username,
-                "email": request.email,
-                "role": role_value,
-                "role_name": get_role_name(role_value),
-                "created_at": created_at_str,
-                "updated_at": updated_at_str
-            }
-        )
     except SQLAlchemyError as e:
         db.rollback()
-        return UserResponse(
-            status="error",
-            message=f"Database query failed: {str(e)}"
-        )
+        return fail_internal(e, "新增用户")
     except Exception as e:
         db.rollback()
-        return UserResponse(
-            status="error",
-            message=f"Unexpected error: {str(e)}"
-        )
+        return fail_internal(e, "新增用户")
 
 
 # 修改用户
-@router.put("/users/update/{id}", response_model=UserResponse)
-async def users_update(
-    id: int,
-    request: UserUpdateRequest,
-    db: Session = Depends(get_db)
-):
+@router.put("/users/update/{id}")
+async def users_update(id: int, request: UserUpdateRequest, db: Session = Depends(get_db)):
     try:
-        from datetime import datetime
-        import bcrypt
-        current_time = datetime.now()
+        existing = db.execute(
+            text("SELECT id, role FROM users WHERE id = :id LIMIT 1"), {"id": id}
+        ).fetchone()
+        if existing is None:
+            return fail("用户不存在")
 
-        password_hash = None
-        if request.password:
-            truncated_password = request.password[:72]
-            password_hash = bcrypt.hashpw(truncated_password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+        updates: dict = {}
+        if request.username is not None:
+            conflict = db.execute(
+                text("SELECT id FROM users WHERE username = :username AND id != :id LIMIT 1"),
+                {"username": request.username, "id": id},
+            ).fetchone()
+            if conflict:
+                return fail(f"用户名 {request.username} 已存在")
+            updates["username"] = request.username
 
-        update_data = {
-            "username": request.username,
-            "password": password_hash,
-            "email": request.email,
-            "role": request.role,
-            "updated_at": current_time,
-            "id": id
-        }
+        if request.email is not None:
+            conflict = db.execute(
+                text("SELECT id FROM users WHERE email = :email AND id != :id LIMIT 1"),
+                {"email": request.email, "id": id},
+            ).fetchone()
+            if conflict:
+                return fail(f"邮箱 {request.email} 已存在")
+            updates["email"] = request.email
 
-        set_clauses = []
-        values = {}
-        for key, value in update_data.items():
-            if value is not None and key != "id":
-                set_clauses.append(f"{key} = :{key}")
-                values[key] = value
+        if request.password is not None:
+            updates["password"] = _hash_password(request.password)
 
-        if not set_clauses:
-            return UserResponse(
-                status="ok",
-                message="No data to update",
-                data=None
+        if request.role is not None:
+            # 不允许把最后一个超管降级，否则没人能再管理系统
+            if existing.role == ROLE_SUPER_ADMIN and request.role != ROLE_SUPER_ADMIN:
+                remaining = db.execute(
+                    text("SELECT COUNT(*) as count FROM users WHERE role = :role AND id != :id"),
+                    {"role": ROLE_SUPER_ADMIN, "id": id},
+                ).fetchone().count
+                if remaining == 0:
+                    return fail("系统至少需要保留一个超管，不能降级最后一个超管")
+            updates["role"] = request.role
+
+        if not updates:
+            return fail("没有需要更新的字段")
+
+        set_sql = ", ".join(f"{field} = :{field}" for field in updates)
+        db.execute(
+            text(f"UPDATE users SET {set_sql}, updated_at = NOW() WHERE id = :id"),
+            {**updates, "id": id},
+        )
+        # 账号邮箱变更时同步员工档案的邮箱，避免两张表的邮箱长期不一致
+        if "email" in updates:
+            db.execute(
+                text("UPDATE employees SET email = :email, updated_at = NOW() WHERE user_id = :id"),
+                {"email": updates["email"], "id": id},
             )
-
-        values["id"] = id
-        set_str = ", ".join(set_clauses)
-        sql = f"UPDATE users SET {set_str} WHERE id = :id"
-
-        result = db.execute(text(sql), values)
         db.commit()
 
-        if result.rowcount == 0:
-            return UserResponse(
-                status="ok",
-                message="User not found",
-                data=None
-            )
+        # 返回库里的真实值，原先是回显请求体，没传的字段会返回 null
+        return ok(_fetch_user(db, id), "修改用户成功")
 
-        updated_at_str = current_time.strftime("%Y-%m-%d %H:%M:%S")
-
-        select_result = db.execute(
-            text("""
-                SELECT id, username, email, role,
-                       DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as created_at
-                FROM users WHERE id = :id LIMIT 1
-            """),
-            {"id": id}
-        )
-        record = select_result.fetchone()
-
-        return UserResponse(
-            status="ok",
-            message="User updated successfully",
-            data={
-                "id": id,
-                "username": request.username,
-                "email": request.email,
-                "role": request.role,
-                "role_name": get_role_name(request.role) if request.role is not None else None,
-                "created_at": record.created_at if record else None,
-                "updated_at": updated_at_str
-            }
-        )
     except SQLAlchemyError as e:
         db.rollback()
-        return UserResponse(
-            status="error",
-            message=f"Database query failed: {str(e)}"
-        )
+        return fail_internal(e, "修改用户")
     except Exception as e:
         db.rollback()
-        return UserResponse(
-            status="error",
-            message=f"Unexpected error: {str(e)}"
-        )
+        return fail_internal(e, "修改用户")
 
 
 # 删除用户
-@router.delete("/users/delete/{id}", response_model=UserResponse)
-async def users_delete(
-    id: int,
-    db: Session = Depends(get_db)
-):
+@router.delete("/users/delete/{id}")
+async def users_delete(id: int, db: Session = Depends(get_db)):
     try:
-        result = db.execute(text("DELETE FROM users WHERE id = :id"), {"id": id})
+        existing = db.execute(
+            text("SELECT id, role FROM users WHERE id = :id LIMIT 1"), {"id": id}
+        ).fetchone()
+        if existing is None:
+            return fail("用户不存在")
+
+        if existing.role == ROLE_SUPER_ADMIN:
+            remaining = db.execute(
+                text("SELECT COUNT(*) as count FROM users WHERE role = :role AND id != :id"),
+                {"role": ROLE_SUPER_ADMIN, "id": id},
+            ).fetchone().count
+            if remaining == 0:
+                return fail("系统至少需要保留一个超管，不能删除最后一个超管")
+
+        linked = db.execute(
+            text("SELECT id, name FROM employees WHERE user_id = :id LIMIT 1"), {"id": id}
+        ).fetchone()
+
+        # employees.user_id 外键是 ON DELETE SET NULL，员工档案会保留但失去登录账号
+        db.execute(text("DELETE FROM users WHERE id = :id"), {"id": id})
         db.commit()
 
-        if result.rowcount == 0:
-            return UserResponse(
-                status="ok",
-                message="User not found",
-                data=None
-            )
+        message = "删除用户成功"
+        if linked:
+            message += f"（员工「{linked.name}」的档案已保留，但不再有登录账号）"
+        return ok({"id": id, "employee_id": linked.id if linked else None}, message)
 
-        return UserResponse(
-            status="ok",
-            message="User deleted successfully",
-            data={"id": id}
-        )
     except SQLAlchemyError as e:
         db.rollback()
-        return UserResponse(
-            status="error",
-            message=f"Database query failed: {str(e)}"
-        )
+        return fail_internal(e, "删除用户")
     except Exception as e:
         db.rollback()
-        return UserResponse(
-            status="error",
-            message=f"Unexpected error: {str(e)}"
-        )
+        return fail_internal(e, "删除用户")

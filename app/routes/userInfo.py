@@ -1,634 +1,397 @@
-from fastapi import APIRouter, Depends
 from typing import Optional
-from pydantic import BaseModel, Field
-from app.dependencies.database import get_db
-from sqlalchemy import text
-from sqlalchemy.orm import Session
-from sqlalchemy.exc import SQLAlchemyError
-from datetime import datetime
+
 import bcrypt
-import re
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.constants import (
+    EMPLOYEE_RESIGNED,
+    EMPLOYEE_STATUS_MAP,
+    PAGE_SIZE_DEFAULT,
+    PAGE_SIZE_MAX,
+    ROLE_ADMIN,
+    ROLE_EMPLOYEE,
+    ROLE_SUPER_ADMIN,
+    get_role_name,
+)
+from app.dependencies.database import get_db
+from app.schemas.employee import (
+    NULLABLE_FIELDS,
+    EmployeeAddRequest,
+    EmployeeUpdateRequest,
+)
+from app.utils.password import generate_initial_password, truncate_for_bcrypt
+from app.utils.response import fail, fail_internal, ok, page
+from app.utils.username import build_unique_username
+from app.utils.validators import parse_date_strict
 
 router = APIRouter(tags=["Employees"])
 
+# 列表与详情共用同一份字段，避免两边字段对不上（原先详情缺 approver/role 信息）
+EMPLOYEE_COLUMNS = """
+    e.id, e.user_id, e.name, e.gender,
+    DATE_FORMAT(e.birthday, '%Y-%m-%d') as birthday,
+    e.phone, e.email, e.dept_code,
+    COALESCE(d.dept_name, e.department_name) as department_name,
+    e.position,
+    DATE_FORMAT(e.hire_date, '%Y-%m-%d') as hire_date,
+    DATE_FORMAT(e.confirmation_date, '%Y-%m-%d') as confirmation_date,
+    DATE_FORMAT(e.resignation_date, '%Y-%m-%d') as resignation_date,
+    e.status, e.salary, e.education,
+    e.approver_id, approver.name as approver_name,
+    u.username, u.role as role_code, r.id as role_id, r.role_name,
+    e.creator_id, e.updater_id,
+    DATE_FORMAT(e.created_at, '%Y-%m-%d %H:%i:%s') as created_at,
+    DATE_FORMAT(e.updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
+"""
 
-class EmployeeResponse(BaseModel):
-    status: str = Field("ok", description="状态")
-    message: str = Field(..., description="状态描述")
-    data: Optional[dict] = Field(None, description="员工数据")
+# 员工与账号统一通过 e.user_id 关联；角色通过 users.role = roles.role_code 关联。
+# 原先 /employees/all 按 email 关联、/employees/admins 按 id 关联，
+# 且 admins 里错写成 u.role = r.role_id（该列全是 NULL，角色名恒为空）。
+EMPLOYEE_JOINS = """
+    FROM employees e
+    LEFT JOIN departments d ON d.dept_code = e.dept_code
+    LEFT JOIN users u ON u.id = e.user_id
+    LEFT JOIN roles r ON r.role_code = u.role
+    LEFT JOIN employees approver ON approver.id = e.approver_id
+"""
 
-
-class EmployeeListResponse(BaseModel):
-    status: str = Field("ok", description="状态")
-    message: str = Field(..., description="状态描述")
-    data: Optional[dict] = Field(None, description="员工列表")
-
-
-class EmployeeAddRequest(BaseModel):
-    name: str = Field(..., min_length=1, max_length=100, description="姓名")
-    gender: Optional[str] = Field(None, max_length=10, description="性别")
-    birthday: Optional[str] = Field(None, description="生日，格式: YYYY-MM-DD")
-    phone: Optional[str] = Field(None, max_length=20, description="手机")
-    email: Optional[str] = Field(None, max_length=100, description="邮箱")
-    dept_code: Optional[str] = Field(None, max_length=50, description="部门编码")
-    position: Optional[str] = Field(None, max_length=100, description="职位")
-    hire_date: Optional[str] = Field(None, description="入职日期，格式: YYYY-MM-DD")
-    confirmation_date: Optional[str] = Field(None, description="转正日期，格式: YYYY-MM-DD")
-    status: Optional[int] = Field(None, ge=0, le=1, description="在职状态: 0-离职, 1-在职")
-    salary: Optional[int] = Field(None, description="薪资")
-    education: Optional[str] = Field(None, max_length=50, description="学历")
-    role: Optional[int] = Field(2, ge=0, le=2, description="角色: 0-超管, 1-管理员, 2-员工")
-    approver_id: Optional[int] = Field(None, description="上级领导人ID")
-
-
-class EmployeeUpdateRequest(BaseModel):
-    name: Optional[str] = Field(None, min_length=1, max_length=100, description="姓名")
-    gender: Optional[str] = Field(None, max_length=10, description="性别")
-    birthday: Optional[str] = Field(None, description="生日，格式: YYYY-MM-DD")
-    phone: Optional[str] = Field(None, max_length=20, description="手机")
-    email: Optional[str] = Field(None, max_length=100, description="邮箱")
-    dept_code: Optional[str] = Field(None, max_length=50, description="部门编码")
-    position: Optional[str] = Field(None, max_length=100, description="职位")
-    hire_date: Optional[str] = Field(None, description="入职日期，格式: YYYY-MM-DD")
-    confirmation_date: Optional[str] = Field(None, description="转正日期，格式: YYYY-MM-DD")
-    resignation_date: Optional[str] = Field(None, description="离职日期，格式: YYYY-MM-DD")
-    status: Optional[int] = Field(None, ge=0, le=1, description="在职状态: 0-离职, 1-在职")
-    salary: Optional[int] = Field(None, description="薪资")
-    education: Optional[str] = Field(None, max_length=50, description="学历")
-    role_id: Optional[int] = Field(None, description="角色ID，关联角色表")
+SORTABLE_COLUMNS = {
+    "id": "e.id",
+    "name": "e.name",
+    "hire_date": "e.hire_date",
+    "salary": "e.salary",
+    "status": "e.status",
+    "created_at": "e.created_at",
+}
 
 
-def parse_date(date_str: Optional[str]) -> Optional[datetime]:
-    if not date_str:
-        return None
-    try:
-        return datetime.strptime(date_str, "%Y-%m-%d")
-    except ValueError:
-        return None
+def _row_to_employee(record) -> dict:
+    return {
+        "id": record.id,
+        "user_id": record.user_id,
+        "name": record.name,
+        "gender": record.gender,
+        "birthday": record.birthday,
+        "phone": record.phone,
+        "email": record.email,
+        "dept_code": record.dept_code,
+        "department_name": record.department_name,
+        "position": record.position,
+        "hire_date": record.hire_date,
+        "confirmation_date": record.confirmation_date,
+        "resignation_date": record.resignation_date,
+        "status": record.status,
+        "status_name": EMPLOYEE_STATUS_MAP.get(record.status, "未知"),
+        "salary": record.salary,
+        "education": record.education,
+        "approver_id": record.approver_id,
+        "approver_name": record.approver_name,
+        "username": record.username,
+        "role_id": record.role_id,
+        "role_code": record.role_code,
+        "role_name": record.role_name or get_role_name(record.role_code),
+        "creator_id": record.creator_id,
+        "updater_id": record.updater_id,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+    }
 
 
-def get_department_by_code(db: Session, dept_code: Optional[str]) -> Optional[str]:
+def _resolve_department(db: Session, dept_code: Optional[str]) -> Optional[str]:
+    """校验部门编码并返回部门名。编码不存在时抛业务错误而不是静默写 NULL。"""
     if not dept_code:
         return None
-    result = db.execute(text("SELECT dept_name FROM departments WHERE dept_code = :dept_code LIMIT 1"), {"dept_code": dept_code})
-    record = result.fetchone()
-    return record.dept_name if record else None
+    record = db.execute(
+        text("SELECT dept_name FROM departments WHERE dept_code = :dept_code LIMIT 1"),
+        {"dept_code": dept_code},
+    ).fetchone()
+    if record is None:
+        raise ValueError(f"部门编码 {dept_code} 不存在")
+    return record.dept_name
 
 
-def chinese_to_pinyin(name: str) -> str:
-    """将中文姓名转换为拼音（简化版）"""
-    pinyin_map = {
-        '赵': 'zhao', '钱': 'qian', '孙': 'sun', '李': 'li', '周': 'zhou', '吴': 'wu', '郑': 'zheng', '王': 'wang',
-        '冯': 'feng', '陈': 'chen', '褚': 'chu', '卫': 'wei', '蒋': 'jiang', '沈': 'shen', '韩': 'han', '杨': 'yang',
-        '朱': 'zhu', '秦': 'qin', '尤': 'you', '许': 'xu', '何': 'he', '吕': 'lv', '施': 'shi', '张': 'zhang',
-        '孔': 'kong', '曹': 'cao', '严': 'yan', '华': 'hua', '金': 'jin', '魏': 'wei', '陶': 'tao', '姜': 'jiang',
-        '谢': 'xie', '宋': 'song', '庞': 'pang', '董': 'dong', '梁': 'liang', '邓': 'deng', '贾': 'jia', '郭': 'guo',
-        '林': 'lin', '罗': 'luo', '高': 'gao', '殷': 'yin', '徐': 'xu', '马': 'ma', '蔡': 'cai', '胡': 'hu',
-        '刘': 'liu', '关': 'guan', '张': 'zhang', '赵': 'zhao', '黄': 'huang', '吴': 'wu', '周': 'zhou', '徐': 'xu',
-        '孙': 'sun', '马': 'ma', '朱': 'zhu', '胡': 'hu', '林': 'lin', '何': 'he', '郭': 'guo', '罗': 'luo',
-        '梁': 'liang', '宋': 'song', '郑': 'zheng', '谢': 'xie', '韩': 'han', '唐': 'tang', '冯': 'feng', '于': 'yu',
-        '董': 'dong', '萧': 'xiao', '程': 'cheng', '曹': 'cao', '袁': 'yuan', '邓': 'deng', '许': 'xu', '傅': 'fu',
-        '沈': 'shen', '曾': 'zeng', '彭': 'peng', '吕': 'lv', '苏': 'su', '卢': 'lu', '蒋': 'jiang', '蔡': 'cai',
-        '贾': 'jia', '丁': 'ding', '魏': 'wei', '薛': 'xue', '叶': 'ye', '阎': 'yan', '余': 'yu', '潘': 'pan',
-        '杜': 'du', '戴': 'dai', '夏': 'xia', '钟': 'zhong', '汪': 'wang', '田': 'tian', '任': 'ren', '姜': 'jiang',
-        '范': 'fan', '方': 'fang', '石': 'shi', '姚': 'yao', '谭': 'tan', '廖': 'liao', '邹': 'zou', '熊': 'xiong',
-        '金': 'jin', '陆': 'lu', '郝': 'hao', '孔': 'kong', '白': 'bai', '崔': 'cui', '康': 'kang', '毛': 'mao',
-        '邱': 'qiu', '秦': 'qin', '江': 'jiang', '史': 'shi', '顾': 'gu', '侯': 'hou', '邵': 'shao', '孟': 'meng',
-        '龙': 'long', '万': 'wan', '段': 'duan', '雷': 'lei', '钱': 'qian', '汤': 'tang', '尹': 'yin', '易': 'yi',
-        '常': 'chang', '武': 'wu', '乔': 'qiao', '贺': 'he', '赖': 'lai', '龚': 'gong', '文': 'wen', '王': 'wang',
-        '明': 'ming', '伟': 'wei', '丽': 'li', '芳': 'fang', '强': 'qiang', '军': 'jun', '英': 'ying', '华': 'hua',
-        '敏': 'min', '静': 'jing', '磊': 'lei', '勇': 'yong', '艳': 'yan', '杰': 'jie', '娜': 'na', '涛': 'tao',
-        '涛': 'tao', '鹏': 'peng', '欣': 'xin', '亮': 'liang', '凯': 'kai', '佳': 'jia', '超': 'chao', '云': 'yun',
-        '萍': 'ping', '燕': 'yan', '峰': 'feng', '婷': 'ting', '磊': 'lei', '琳': 'lin', '浩': 'hao', '宇': 'yu',
-        '涛': 'tao', '洋': 'yang', '阳': 'yang', '雪': 'xue', '芳': 'fang', '丹': 'dan', '蕾': 'lei', '娜': 'na',
-        '佳': 'jia', '琪': 'qi', '琳': 'lin', '婷': 'ting', '雅': 'ya', '琴': 'qin', '静': 'jing', '雯': 'wen',
-        '妍': 'yan', '晴': 'qing', '萍': 'ping', '燕': 'yan', '妮': 'ni', '娜': 'na', '蓉': 'rong', '芳': 'fang',
-        '婷': 'ting', '慧': 'hui', '敏': 'min', '娜': 'na', '琳': 'lin', '洁': 'jie', '燕': 'yan', '萍': 'ping',
-        '霞': 'xia', '芳': 'fang', '婷': 'ting', '娜': 'na', '丽': 'li', '敏': 'min', '燕': 'yan', '琴': 'qin',
-        '雪': 'xue', '梅': 'mei', '兰': 'lan', '竹': 'zhu', '菊': 'ju', '桂': 'gui', '花': 'hua', '叶': 'ye',
-        '春': 'chun', '夏': 'xia', '秋': 'qiu', '冬': 'dong', '天': 'tian', '日': 'ri', '月': 'yue', '星': 'xing',
-        '风': 'feng', '云': 'yun', '雨': 'yu', '雪': 'xue', '雷': 'lei', '电': 'dian', '山': 'shan', '水': 'shui',
-        '江': 'jiang', '河': 'he', '湖': 'hu', '海': 'hai', '田': 'tian', '土': 'tu', '火': 'huo', '金': 'jin',
-        '木': 'mu', '水': 'shui', '土': 'tu', '人': 'ren', '口': 'kou', '手': 'shou', '足': 'zu', '目': 'mu',
-        '耳': 'er', '鼻': 'bi', '舌': 'she', '心': 'xin', '肝': 'gan', '脾': 'pi', '肺': 'fei', '肾': 'shen',
-        '头': 'tou', '发': 'fa', '面': 'mian', '眉': 'mei', '眼': 'yan', '鼻': 'bi', '嘴': 'zui', '牙': 'ya',
-        '王': 'wang', '李': 'li', '张': 'zhang', '刘': 'liu', '陈': 'chen', '杨': 'yang', '黄': 'huang', '赵': 'zhao',
-        '周': 'zhou', '吴': 'wu', '徐': 'xu', '孙': 'sun', '马': 'ma', '朱': 'zhu', '胡': 'hu', '林': 'lin',
-        '何': 'he', '郭': 'guo', '罗': 'luo', '高': 'gao', '梁': 'liang', '谢': 'xie', '宋': 'song', '唐': 'tang',
-        '许': 'xu', '邓': 'deng', '冯': 'feng', '韩': 'han', '曹': 'cao', '曾': 'zeng', '彭': 'peng', '萧': 'xiao',
-        '蔡': 'cai', '潘': 'pan', '田': 'tian', '董': 'dong', '袁': 'yuan', '于': 'yu', '余': 'yu', '叶': 'ye',
-        '蒋': 'jiang', '杜': 'du', '苏': 'su', '魏': 'wei', '吕': 'lv', '丁': 'ding', '任': 'ren', '沈': 'shen',
-        '姚': 'yao', '卢': 'lu', '傅': 'fu', '钟': 'zhong', '姜': 'jiang', '崔': 'cui', '谭': 'tan', '廖': 'liao',
-        '范': 'fan', '汪': 'wang', '陆': 'lu', '金': 'jin', '石': 'shi', '戴': 'dai', '贾': 'jia', '韦': 'wei',
-        '夏': 'xia', '邱': 'qiu', '方': 'fang', '侯': 'hou', '邹': 'zou', '熊': 'xiong', '孟': 'meng', '秦': 'qin',
-        '白': 'bai', '江': 'jiang', '阎': 'yan', '薛': 'xue', '尹': 'yin', '段': 'duan', '雷': 'lei', '史': 'shi',
-        '龙': 'long', '陶': 'tao', '黎': 'li', '贺': 'he', '顾': 'gu', '毛': 'mao', '郝': 'hao', '龚': 'gong',
-        '邵': 'shao', '万': 'wan', '钱': 'qian', '严': 'yan', '赖': 'lai', '覃': 'qin', '洪': 'hong', '武': 'wu',
-        '莫': 'mo', '孔': 'kong', '汤': 'tang', '向': 'xiang', '常': 'chang', '温': 'wen', '康': 'kang', '施': 'shi',
-        '文': 'wen', '牛': 'niu', '樊': 'fan', '葛': 'ge', '邢': 'xing', '安': 'an', '齐': 'qi', '易': 'yi',
-        '乔': 'qiao', '伍': 'wu', '庞': 'pang', '颜': 'yan', '倪': 'ni', '庄': 'zhuang', '聂': 'nie', '章': 'zhang',
-        '鲁': 'lu', '岳': 'yue', '翟': 'zhai', '殷': 'yin', '詹': 'zhan', '申': 'shen', '欧': 'ou', '耿': 'geng',
-        '关': 'guan', '兰': 'lan', '焦': 'jiao', '俞': 'yu', '左': 'zuo', '柳': 'liu', '甘': 'gan', '祝': 'zhu',
-        '包': 'bao', '宁': 'ning', '尚': 'shang', '符': 'fu', '舒': 'shu', '阮': 'ruan', '柯': 'ke', '纪': 'ji',
-        '梅': 'mei', '童': 'tong', '凌': 'ling', '毕': 'bi', '单': 'shan', '季': 'ji', '霍': 'huo', '涂': 'tu',
-        '成': 'cheng', '苗': 'miao', '谷': 'gu', '盛': 'sheng', '曲': 'qu', '翁': 'weng', '冉': 'ran', '骆': 'luo',
-        '蓝': 'lan', '路': 'lu', '游': 'you', '辛': 'xin', '靳': 'jin', '管': 'guan', '柴': 'chai', '蒙': 'meng',
-        '鲍': 'bao', '华': 'hua', '喻': 'yu', '祁': 'qi', '蒲': 'pu', '房': 'fang', '滕': 'teng', '屈': 'qu',
-        '饶': 'rao', '解': 'xie', '牟': 'mu', '艾': 'ai', '尤': 'you', '阳': 'yang', '时': 'shi', '穆': 'mu',
-        '农': 'nong', '司': 'si', '卓': 'zhuo', '古': 'gu', '吉': 'ji', '缪': 'miao', '简': 'jian', '车': 'che',
-        '项': 'xiang', '连': 'lian', '芦': 'lu', '麦': 'mai', '褚': 'chu', '娄': 'lou', '窦': 'dou', '戚': 'qi',
-        '岑': 'cen', '景': 'jing', '党': 'dang', '宫': 'gong', '费': 'fei', '卜': 'bu', '冷': 'leng', '晏': 'yan',
-        '席': 'xi', '卫': 'wei', '米': 'mi', '柏': 'bai', '宗': 'zong', '翟': 'zhai', '桂': 'gui', '全': 'quan',
-        '佟': 'tong', '应': 'ying', '臧': 'zang', '闵': 'min', '苟': 'gou', '邬': 'wu', '边': 'bian', '卞': 'bian',
-        '姬': 'ji', '师': 'shi', '和': 'he', '仇': 'qiu', '栾': 'luan', '隋': 'sui', '商': 'shang', '刁': 'diao',
-        '沙': 'sha', '荣': 'rong', '巫': 'wu', '寇': 'kou', '桑': 'sang', '郎': 'lang', '甄': 'zhen', '丛': 'cong',
-        '仲': 'zhong', '虞': 'yu', '敖': 'ao', '巩': 'gong', '明': 'ming', '佘': 'she', '池': 'chi', '查': 'zha',
-        '麻': 'ma', '苑': 'yuan', '迟': 'chi', '邝': 'kuang', '官': 'guan', '封': 'feng', '谈': 'tan', '匡': 'kuang',
-        '鞠': 'ju', '惠': 'hui', '荆': 'jing', '乐': 'le', '冀': 'ji', '郁': 'yu', '胥': 'xu', '南': 'nan',
-        '班': 'ban', '储': 'chu', '原': 'yuan', '栗': 'li', '燕': 'yan', '楚': 'chu', '鄢': 'yan', '劳': 'lao',
-        '谌': 'chen', '奚': 'xi', '皮': 'pi', '粟': 'su', '冼': 'xian', '蔺': 'lin', '楼': 'lou', '盘': 'pan',
-        '满': 'man', '闻': 'wen', '位': 'wei', '厉': 'li', '伊': 'yi', '仇': 'qiu', '甘': 'gan', '牟': 'mu',
-        '艾': 'ai', '阳': 'yang', '詹': 'zhan', '申': 'shen', '滕': 'teng', '屈': 'qu', '饶': 'rao', '解': 'xie',
-        '牟': 'mu', '艾': 'ai', '尤': 'you', '阳': 'yang', '时': 'shi', '穆': 'mu', '农': 'nong', '司': 'si',
-        '卓': 'zhuo', '古': 'gu', '吉': 'ji', '缪': 'miao', '简': 'jian', '车': 'che', '项': 'xiang', '连': 'lian',
-        '芦': 'lu', '麦': 'mai', '褚': 'chu', '娄': 'lou', '窦': 'dou', '戚': 'qi', '岑': 'cen', '景': 'jing',
-        '党': 'dang', '宫': 'gong', '费': 'fei', '卜': 'bu', '冷': 'leng', '晏': 'yan', '席': 'xi', '卫': 'wei',
-        '米': 'mi', '柏': 'bai', '宗': 'zong', '翟': 'zhai', '桂': 'gui', '全': 'quan', '佟': 'tong', '应': 'ying',
-        '臧': 'zang', '闵': 'min', '苟': 'gou', '邬': 'wu', '边': 'bian', '卞': 'bian', '姬': 'ji', '师': 'shi',
-        '和': 'he', '仇': 'qiu', '栾': 'luan', '隋': 'sui', '商': 'shang', '刁': 'diao', '沙': 'sha', '荣': 'rong',
-        '巫': 'wu', '寇': 'kou', '桑': 'sang', '郎': 'lang', '甄': 'zhen', '丛': 'cong', '仲': 'zhong', '虞': 'yu',
-        '敖': 'ao', '巩': 'gong', '明': 'ming', '佘': 'she', '池': 'chi', '查': 'zha', '麻': 'ma', '苑': 'yuan',
-        '迟': 'chi', '邝': 'kuang', '官': 'guan', '封': 'feng', '谈': 'tan', '匡': 'kuang', '鞠': 'ju', '惠': 'hui',
-        '荆': 'jing', '乐': 'le', '冀': 'ji', '郁': 'yu', '胥': 'xu', '南': 'nan', '班': 'ban', '储': 'chu',
-        '原': 'yuan', '栗': 'li', '燕': 'yan', '楚': 'chu', '鄢': 'yan', '劳': 'lao', '谌': 'chen', '奚': 'xi',
-        '皮': 'pi', '粟': 'su', '冼': 'xian', '蔺': 'lin', '楼': 'lou', '盘': 'pan', '满': 'man', '闻': 'wen',
-        '位': 'wei', '厉': 'li', '伊': 'yi', '仇': 'qiu', '甘': 'gan', '牟': 'mu', '艾': 'ai', '阳': 'yang',
-        '明': 'ming', '伟': 'wei', '丽': 'li', '强': 'qiang', '军': 'jun', '勇': 'yong', '杰': 'jie', '磊': 'lei',
-        '涛': 'tao', '鹏': 'peng', '超': 'chao', '亮': 'liang', '凯': 'kai', '鑫': 'xin', '欣': 'xin', '浩': 'hao',
-        '宇': 'yu', '洋': 'yang', '阳': 'yang', '雪': 'xue', '婷': 'ting', '琳': 'lin', '静': 'jing', '雅': 'ya',
-        '琴': 'qin', '雯': 'wen', '妍': 'yan', '晴': 'qing', '萍': 'ping', '燕': 'yan', '妮': 'ni', '娜': 'na',
-        '蓉': 'rong', '洁': 'jie', '慧': 'hui', '敏': 'min', '芳': 'fang', '丹': 'dan', '蕾': 'lei', '梅': 'mei',
-        '兰': 'lan', '竹': 'zhu', '菊': 'ju', '桂': 'gui', '花': 'hua', '叶': 'ye', '春': 'chun', '夏': 'xia',
-        '秋': 'qiu', '冬': 'dong', '天': 'tian', '日': 'ri', '月': 'yue', '星': 'xing', '风': 'feng', '云': 'yun',
-        '雨': 'yu', '雷': 'lei', '电': 'dian', '山': 'shan', '水': 'shui', '江': 'jiang', '河': 'he', '湖': 'hu',
-        '海': 'hai', '田': 'tian', '土': 'tu', '火': 'huo', '金': 'jin', '木': 'mu', '人': 'ren', '口': 'kou',
-        '手': 'shou', '足': 'zu', '目': 'mu', '耳': 'er', '鼻': 'bi', '舌': 'she', '心': 'xin', '肝': 'gan',
-        '脾': 'pi', '肺': 'fei', '肾': 'shen', '头': 'tou', '发': 'fa', '面': 'mian', '眉': 'mei', '眼': 'yan',
-        '嘴': 'zui', '牙': 'ya', '王': 'wang', '李': 'li', '张': 'zhang', '刘': 'liu', '陈': 'chen', '杨': 'yang',
-        '黄': 'huang', '赵': 'zhao', '周': 'zhou', '吴': 'wu', '徐': 'xu', '孙': 'sun', '马': 'ma', '朱': 'zhu',
-        '胡': 'hu', '林': 'lin', '何': 'he', '郭': 'guo', '罗': 'luo', '高': 'gao', '梁': 'liang', '谢': 'xie',
-        '宋': 'song', '唐': 'tang', '许': 'xu', '邓': 'deng', '冯': 'feng', '韩': 'han', '曹': 'cao', '曾': 'zeng',
-        '彭': 'peng', '萧': 'xiao', '蔡': 'cai', '潘': 'pan', '田': 'tian', '董': 'dong', '袁': 'yuan', '于': 'yu',
-        '余': 'yu', '叶': 'ye', '蒋': 'jiang', '杜': 'du', '苏': 'su', '魏': 'wei', '吕': 'lv', '丁': 'ding',
-        '任': 'ren', '沈': 'shen', '姚': 'yao', '卢': 'lu', '傅': 'fu', '钟': 'zhong', '姜': 'jiang', '崔': 'cui',
-        '谭': 'tan', '廖': 'liao', '范': 'fan', '汪': 'wang', '陆': 'lu', '金': 'jin', '石': 'shi', '戴': 'dai',
-        '贾': 'jia', '韦': 'wei', '夏': 'xia', '邱': 'qiu', '方': 'fang', '侯': 'hou', '邹': 'zou', '熊': 'xiong',
-        '孟': 'meng', '秦': 'qin', '白': 'bai', '江': 'jiang', '阎': 'yan', '薛': 'xue', '尹': 'yin', '段': 'duan',
-        '雷': 'lei', '史': 'shi', '龙': 'long', '陶': 'tao', '黎': 'li', '贺': 'he', '顾': 'gu', '毛': 'mao',
-        '郝': 'hao', '龚': 'gong', '邵': 'shao', '万': 'wan', '钱': 'qian', '严': 'yan', '赖': 'lai', '覃': 'qin',
-        '洪': 'hong', '武': 'wu', '莫': 'mo', '孔': 'kong', '汤': 'tang', '向': 'xiang', '常': 'chang', '温': 'wen',
-        '康': 'kang', '施': 'shi', '文': 'wen', '牛': 'niu', '樊': 'fan', '葛': 'ge', '邢': 'xing', '安': 'an',
-        '齐': 'qi', '易': 'yi', '乔': 'qiao', '伍': 'wu', '庞': 'pang', '颜': 'yan', '倪': 'ni', '庄': 'zhuang',
-        '聂': 'nie', '章': 'zhang', '鲁': 'lu', '岳': 'yue', '翟': 'zhai', '殷': 'yin', '詹': 'zhan', '申': 'shen',
-        '欧': 'ou', '耿': 'geng', '关': 'guan', '兰': 'lan', '焦': 'jiao', '俞': 'yu', '左': 'zuo', '柳': 'liu',
-        '甘': 'gan', '祝': 'zhu', '包': 'bao', '宁': 'ning', '尚': 'shang', '符': 'fu', '舒': 'shu', '阮': 'ruan',
-        '柯': 'ke', '纪': 'ji', '梅': 'mei', '童': 'tong', '凌': 'ling', '毕': 'bi', '单': 'shan', '季': 'ji',
-        '霍': 'huo', '涂': 'tu', '成': 'cheng', '苗': 'miao', '谷': 'gu', '盛': 'sheng', '曲': 'qu', '翁': 'weng',
-        '冉': 'ran', '骆': 'luo', '蓝': 'lan', '路': 'lu', '游': 'you', '辛': 'xin', '靳': 'jin', '管': 'guan',
-        '柴': 'chai', '蒙': 'meng', '鲍': 'bao', '华': 'hua', '喻': 'yu', '祁': 'qi', '蒲': 'pu', '房': 'fang',
-        '滕': 'teng', '屈': 'qu', '饶': 'rao', '解': 'xie', '牟': 'mu', '艾': 'ai', '尤': 'you', '阳': 'yang',
-        '时': 'shi', '穆': 'mu', '农': 'nong', '司': 'si', '卓': 'zhuo', '古': 'gu', '吉': 'ji', '缪': 'miao',
-        '简': 'jian', '车': 'che', '项': 'xiang', '连': 'lian', '芦': 'lu', '麦': 'mai', '褚': 'chu', '娄': 'lou',
-        '窦': 'dou', '戚': 'qi', '岑': 'cen', '景': 'jing', '党': 'dang', '宫': 'gong', '费': 'fei', '卜': 'bu',
-        '冷': 'leng', '晏': 'yan', '席': 'xi', '卫': 'wei', '米': 'mi', '柏': 'bai', '宗': 'zong', '翟': 'zhai',
-        '桂': 'gui', '全': 'quan', '佟': 'tong', '应': 'ying', '臧': 'zang', '闵': 'min', '苟': 'gou', '邬': 'wu',
-        '边': 'bian', '卞': 'bian', '姬': 'ji', '师': 'shi', '和': 'he', '仇': 'qiu', '栾': 'luan', '隋': 'sui',
-        '商': 'shang', '刁': 'diao', '沙': 'sha', '荣': 'rong', '巫': 'wu', '寇': 'kou', '桑': 'sang', '郎': 'lang',
-        '甄': 'zhen', '丛': 'cong', '仲': 'zhong', '虞': 'yu', '敖': 'ao', '巩': 'gong', '明': 'ming', '佘': 'she',
-        '池': 'chi', '查': 'zha', '麻': 'ma', '苑': 'yuan', '迟': 'chi', '邝': 'kuang', '官': 'guan', '封': 'feng',
-        '谈': 'tan', '匡': 'kuang', '鞠': 'ju', '惠': 'hui', '荆': 'jing', '乐': 'le', '冀': 'ji', '郁': 'yu',
-        '胥': 'xu', '南': 'nan', '班': 'ban', '储': 'chu', '原': 'yuan', '栗': 'li', '燕': 'yan', '楚': 'chu',
-        '鄢': 'yan', '劳': 'lao', '谌': 'chen', '奚': 'xi', '皮': 'pi', '粟': 'su', '冼': 'xian', '蔺': 'lin',
-        '楼': 'lou', '盘': 'pan', '满': 'man', '闻': 'wen', '位': 'wei', '厉': 'li', '伊': 'yi', '仇': 'qiu',
-        '甘': 'gan', '牟': 'mu', '艾': 'ai', '阳': 'yang', '詹': 'zhan', '申': 'shen', '滕': 'teng', '屈': 'qu',
-        '饶': 'rao', '解': 'xie', '牟': 'mu', '艾': 'ai', '尤': 'you', '阳': 'yang', '时': 'shi', '穆': 'mu',
-        '农': 'nong', '司': 'si', '卓': 'zhuo', '古': 'gu', '吉': 'ji', '缪': 'miao', '简': 'jian', '车': 'che',
-        '项': 'xiang', '连': 'lian', '芦': 'lu', '麦': 'mai', '褚': 'chu', '娄': 'lou', '窦': 'dou', '戚': 'qi',
-        '岑': 'cen', '景': 'jing', '党': 'dang', '宫': 'gong', '费': 'fei', '卜': 'bu', '冷': 'leng', '晏': 'yan',
-        '席': 'xi', '卫': 'wei', '米': 'mi', '柏': 'bai', '宗': 'zong', '翟': 'zhai', '桂': 'gui', '全': 'quan',
-        '佟': 'tong', '应': 'ying', '臧': 'zang', '闵': 'min', '苟': 'gou', '邬': 'wu', '边': 'bian', '卞': 'bian',
-        '姬': 'ji', '师': 'shi', '和': 'he', '仇': 'qiu', '栾': 'luan', '隋': 'sui', '商': 'shang', '刁': 'diao',
-        '沙': 'sha', '荣': 'rong', '巫': 'wu', '寇': 'kou', '桑': 'sang', '郎': 'lang', '甄': 'zhen', '丛': 'cong',
-        '仲': 'zhong', '虞': 'yu', '敖': 'ao', '巩': 'gong', '明': 'ming', '佘': 'she', '池': 'chi', '查': 'zha',
-        '麻': 'ma', '苑': 'yuan', '迟': 'chi', '邝': 'kuang', '官': 'guan', '封': 'feng', '谈': 'tan', '匡': 'kuang',
-        '鞠': 'ju', '惠': 'hui', '荆': 'jing', '乐': 'le', '冀': 'ji', '郁': 'yu', '胥': 'xu', '南': 'nan',
-        '班': 'ban', '储': 'chu', '原': 'yuan', '栗': 'li', '燕': 'yan', '楚': 'chu', '鄢': 'yan', '劳': 'lao',
-        '谌': 'chen', '奚': 'xi', '皮': 'pi', '粟': 'su', '冼': 'xian', '蔺': 'lin', '楼': 'lou', '盘': 'pan',
-        '满': 'man', '闻': 'wen', '位': 'wei', '厉': 'li', '伊': 'yi', '仇': 'qiu', '甘': 'gan', '牟': 'mu',
-        '艾': 'ai', '阳': 'yang', '亮': 'liang', '军': 'jun', '伟': 'wei', '强': 'qiang', '杰': 'jie', '勇': 'yong',
-        '涛': 'tao', '鹏': 'peng', '超': 'chao', '鑫': 'xin', '欣': 'xin', '浩': 'hao', '宇': 'yu', '洋': 'yang',
-        '雪': 'xue', '婷': 'ting', '琳': 'lin', '静': 'jing', '雅': 'ya', '琴': 'qin', '雯': 'wen', '妍': 'yan',
-        '晴': 'qing', '萍': 'ping', '妮': 'ni', '娜': 'na', '蓉': 'rong', '洁': 'jie', '慧': 'hui', '敏': 'min',
-        '芳': 'fang', '丹': 'dan', '蕾': 'lei', '梅': 'mei', '兰': 'lan', '竹': 'zhu', '菊': 'ju', '桂': 'gui',
-        '花': 'hua', '叶': 'ye', '春': 'chun', '夏': 'xia', '秋': 'qiu', '冬': 'dong', '天': 'tian', '日': 'ri',
-        '月': 'yue', '星': 'xing', '风': 'feng', '云': 'yun', '雨': 'yu', '雷': 'lei', '电': 'dian', '山': 'shan',
-        '水': 'shui', '江': 'jiang', '河': 'he', '湖': 'hu', '海': 'hai', '田': 'tian', '土': 'tu', '火': 'huo',
-        '金': 'jin', '木': 'mu', '人': 'ren', '口': 'kou', '手': 'shou', '足': 'zu', '目': 'mu', '耳': 'er',
-        '鼻': 'bi', '舌': 'she', '心': 'xin', '肝': 'gan', '脾': 'pi', '肺': 'fei', '肾': 'shen', '头': 'tou',
-        '发': 'fa', '面': 'mian', '眉': 'mei', '眼': 'yan', '鼻': 'bi', '嘴': 'zui', '牙': 'ya',
-    }
-    
-    result = []
-    for char in name:
-        if char in pinyin_map:
-            result.append(pinyin_map[char])
-        elif re.match(r'[a-zA-Z]', char):
-            result.append(char.lower())
-        elif re.match(r'[0-9]', char):
-            result.append(char)
-        else:
-            result.append('')
-    
-    return ''.join(result)
+def _validate_approver(db: Session, approver_id: Optional[int], employee_id: Optional[int]) -> None:
+    """校验上级领导人：必须存在、不能是自己、不能形成环。"""
+    if approver_id is None:
+        return
+    if employee_id is not None and approver_id == employee_id:
+        raise ValueError("上级领导人不能是本人")
+
+    record = db.execute(
+        text("SELECT id FROM employees WHERE id = :id LIMIT 1"), {"id": approver_id}
+    ).fetchone()
+    if record is None:
+        raise ValueError(f"上级领导人（员工ID {approver_id}）不存在")
+
+    if employee_id is None:
+        return
+
+    # 沿审批链向上走，若回到自己说明成环（A 的上级是 B、B 的上级是 A）
+    seen = {employee_id}
+    cursor = approver_id
+    while cursor is not None:
+        if cursor in seen:
+            raise ValueError("上级领导人设置会形成循环上报关系")
+        seen.add(cursor)
+        parent = db.execute(
+            text("SELECT approver_id FROM employees WHERE id = :id LIMIT 1"), {"id": cursor}
+        ).fetchone()
+        cursor = parent.approver_id if parent else None
 
 
-# 获取所有员工（支持按 id 和 name 过滤）
+def _validate_role_code(db: Session, role_code: Optional[int]) -> None:
+    if role_code is None:
+        return
+    record = db.execute(
+        text("SELECT id FROM roles WHERE role_code = :role_code LIMIT 1"), {"role_code": role_code}
+    ).fetchone()
+    if record is None:
+        raise ValueError(f"角色 {role_code} 在角色表中不存在")
+
+
+def _fetch_employee(db: Session, employee_id: int) -> Optional[dict]:
+    record = db.execute(
+        text(f"SELECT {EMPLOYEE_COLUMNS} {EMPLOYEE_JOINS} WHERE e.id = :id LIMIT 1"),
+        {"id": employee_id},
+    ).fetchone()
+    return _row_to_employee(record) if record else None
+
+
+# 获取所有员工（分页 + 按姓名/部门/在职状态/职位/入职日期筛选）
 @router.get("/employees/all")
 async def employees_all(
     id: Optional[int] = None,
+    user_id: Optional[int] = Query(None, ge=1, description="关联账号 ID（users.id）"),
     name: Optional[str] = None,
-    db: Session = Depends(get_db)
+    dept_code: Optional[str] = None,
+    status: Optional[int] = Query(None, ge=0, le=1),
+    position: Optional[str] = None,
+    hire_date_start: Optional[str] = Query(None, description="入职日期起，YYYY-MM-DD"),
+    hire_date_end: Optional[str] = Query(None, description="入职日期止，YYYY-MM-DD"),
+    page_: int = Query(1, ge=1, alias="page", description="页码"),
+    current: Optional[int] = Query(None, ge=1, description="页码（与 page 等价）"),
+    pageSize: int = Query(PAGE_SIZE_DEFAULT, ge=1, le=PAGE_SIZE_MAX, description="每页条数"),
+    sortBy: str = Query("id", description=f"排序字段: {'/'.join(SORTABLE_COLUMNS)}"),
+    sortOrder: str = Query("asc", pattern="^(asc|desc|ASC|DESC)$"),
+    db: Session = Depends(get_db),
 ):
     try:
+        if sortBy not in SORTABLE_COLUMNS:
+            return fail(f"排序字段只能是 {'/'.join(SORTABLE_COLUMNS)} 之一")
+
+        current_page = current or page_
         where_clauses = []
-        params = {}
+        params: dict = {}
 
         if id is not None:
             where_clauses.append("e.id = :id")
             params["id"] = id
-
-        if name is not None:
+        if user_id is not None:
+            where_clauses.append("e.user_id = :user_id")
+            params["user_id"] = user_id
+        if name:
             where_clauses.append("e.name LIKE :name")
             params["name"] = f"%{name}%"
+        if dept_code:
+            where_clauses.append("e.dept_code = :dept_code")
+            params["dept_code"] = dept_code
+        if status is not None:
+            where_clauses.append("e.status = :status")
+            params["status"] = status
+        if position:
+            where_clauses.append("e.position LIKE :position")
+            params["position"] = f"%{position}%"
+        if hire_date_start:
+            where_clauses.append("e.hire_date >= :hire_date_start")
+            params["hire_date_start"] = parse_date_strict(hire_date_start, "hire_date_start")
+        if hire_date_end:
+            where_clauses.append("e.hire_date <= :hire_date_end")
+            params["hire_date_end"] = parse_date_strict(hire_date_end, "hire_date_end")
 
-        where_sql = ""
-        if where_clauses:
-            where_sql = " WHERE " + " AND ".join(where_clauses)
+        where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
-        result = db.execute(
-            text(f"""
-                SELECT e.id, e.name, e.gender,
-                       DATE_FORMAT(e.birthday, '%Y-%m-%d') as birthday,
-                       e.phone, e.email, e.dept_code,
-                       COALESCE(d.dept_name, e.department_name) as department_name,
-                       e.position,
-                       DATE_FORMAT(e.hire_date, '%Y-%m-%d') as hire_date,
-                       DATE_FORMAT(e.confirmation_date, '%Y-%m-%d') as confirmation_date,
-                       DATE_FORMAT(e.resignation_date, '%Y-%m-%d') as resignation_date,
-                       e.status, e.salary, e.education,
-                       e.approver_id,
-                       approver.name as approver_name,
-                       e.creator_id, e.updater_id,
-                       DATE_FORMAT(e.created_at, '%Y-%m-%d %H:%i:%s') as created_at,
-                       DATE_FORMAT(e.updated_at, '%Y-%m-%d %H:%i:%s') as updated_at,
-                       r.id as role_id,
-                       u.role as role_code
-                FROM employees e
-                LEFT JOIN departments d ON e.dept_code = d.dept_code
-                LEFT JOIN users u ON u.email = e.email
-                LEFT JOIN roles r ON u.role = r.role_code
-                LEFT JOIN employees approver ON e.approver_id = approver.id
-                {where_sql}
-                ORDER BY e.id ASC
-            """),
-            params
+        total = db.execute(
+            text(f"SELECT COUNT(*) as total {EMPLOYEE_JOINS} {where_sql}"), params
+        ).fetchone().total
+
+        # sortBy 走白名单、sortOrder 走正则，不存在拼接注入
+        order_sql = f"ORDER BY {SORTABLE_COLUMNS[sortBy]} {sortOrder.upper()}, e.id ASC"
+        params["limit"] = pageSize
+        params["offset"] = (current_page - 1) * pageSize
+
+        records = db.execute(
+            text(
+                f"SELECT {EMPLOYEE_COLUMNS} {EMPLOYEE_JOINS} {where_sql} "
+                f"{order_sql} LIMIT :limit OFFSET :offset"
+            ),
+            params,
+        ).fetchall()
+
+        return page(
+            [_row_to_employee(r) for r in records],
+            total,
+            current_page,
+            pageSize,
+            "查询员工列表成功",
         )
-        records = result.fetchall()
 
-        employee_list = []
-        for record in records:
-            employee_list.append({
-                "id": record.id,
-                "name": record.name,
-                "gender": record.gender,
-                "birthday": record.birthday,
-                "phone": record.phone,
-                "email": record.email,
-                "dept_code": record.dept_code,
-                "department_name": record.department_name,
-                "position": record.position,
-                "hire_date": record.hire_date,
-                "confirmation_date": record.confirmation_date,
-                "resignation_date": record.resignation_date,
-                "status": record.status,
-                "salary": record.salary,
-                "education": record.education,
-                "approver_id": record.approver_id,
-                "approver_name": record.approver_name,
-                "role_id": record.role_id,
-                "role_code": record.role_code,
-                "creator_id": record.creator_id,
-                "updater_id": record.updater_id,
-                "created_at": record.created_at,
-                "updated_at": record.updated_at
-            })
-
-        return {
-            "status": "ok",
-            "message": "All employees retrieved successfully",
-            "data": {
-                "list": employee_list,
-                "total": len(employee_list)
-            }
-        }
-
+    except ValueError as e:
+        return fail(str(e))
     except SQLAlchemyError as e:
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询员工列表")
     except Exception as e:
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询员工列表")
 
 
 # 获取员工详情
 @router.get("/employees/detail/{id}")
-async def employees_detail(
-    id: int,
-    db: Session = Depends(get_db)
-):
+async def employees_detail(id: int, db: Session = Depends(get_db)):
     try:
-        result = db.execute(
-            text("""
-                SELECT e.id, e.name, e.gender,
-                       DATE_FORMAT(e.birthday, '%Y-%m-%d') as birthday,
-                       e.phone, e.email, e.dept_code,
-                       COALESCE(d.dept_name, e.department_name) as department_name,
-                       e.position,
-                       DATE_FORMAT(e.hire_date, '%Y-%m-%d') as hire_date,
-                       DATE_FORMAT(e.confirmation_date, '%Y-%m-%d') as confirmation_date,
-                       DATE_FORMAT(e.resignation_date, '%Y-%m-%d') as resignation_date,
-                       e.status, e.salary, e.education,
-                       e.creator_id, e.updater_id,
-                       DATE_FORMAT(e.created_at, '%Y-%m-%d %H:%i:%s') as created_at,
-                       DATE_FORMAT(e.updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
-                FROM employees e
-                LEFT JOIN departments d ON e.dept_code = d.dept_code
-                WHERE e.id = :id LIMIT 1
-            """),
-            {"id": id}
-        )
-        record = result.fetchone()
-
-        if record is None:
-            return {
-                "status": "ok",
-                "message": "Employee not found",
-                "data": None
-            }
-
-        return {
-            "status": "ok",
-            "message": "Employee retrieved successfully",
-            "data": {
-                "id": record.id,
-                "name": record.name,
-                "gender": record.gender,
-                "birthday": record.birthday,
-                "phone": record.phone,
-                "email": record.email,
-                "dept_code": record.dept_code,
-                "department_name": record.department_name,
-                "position": record.position,
-                "hire_date": record.hire_date,
-                "confirmation_date": record.confirmation_date,
-                "resignation_date": record.resignation_date,
-                "status": record.status,
-                "salary": record.salary,
-                "education": record.education,
-                "creator_id": record.creator_id,
-                "updater_id": record.updater_id,
-                "created_at": record.created_at,
-                "updated_at": record.updated_at
-            }
-        }
-
+        employee = _fetch_employee(db, id)
+        if employee is None:
+            return fail("员工不存在")
+        return ok(employee, "查询员工详情成功")
     except SQLAlchemyError as e:
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询员工详情")
     except Exception as e:
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询员工详情")
 
 
-# 新增员工
+# 获取所有管理员（含超管）
+@router.get("/employees/admins")
+async def get_all_admins(db: Session = Depends(get_db)):
+    try:
+        records = db.execute(
+            text(
+                f"SELECT {EMPLOYEE_COLUMNS} {EMPLOYEE_JOINS} "
+                "WHERE u.role IN (:super_admin, :admin) ORDER BY e.id DESC"
+            ),
+            {"super_admin": ROLE_SUPER_ADMIN, "admin": ROLE_ADMIN},
+        ).fetchall()
+        return ok([_row_to_employee(r) for r in records], "查询管理员列表成功")
+    except SQLAlchemyError as e:
+        return fail_internal(e, "查询管理员列表")
+    except Exception as e:
+        return fail_internal(e, "查询管理员列表")
+
+
+# 新增员工（同时开通登录账号，整个过程在一个事务里）
 @router.post("/employees/add")
 async def employees_add(
     request: EmployeeAddRequest,
     creator_id: Optional[int] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     try:
-        now = datetime.now()
+        role_code = request.resolved_role_code()
+        if role_code is None:
+            role_code = ROLE_EMPLOYEE
 
-        department_name = get_department_by_code(db, request.dept_code)
-        if request.dept_code and not department_name:
-            return {
-                "status": "error",
-                "message": f"Department with code {request.dept_code} not found",
-                "data": None
-            }
+        department_name = _resolve_department(db, request.dept_code)
+        _validate_approver(db, request.approver_id, None)
+        _validate_role_code(db, role_code)
 
-        # 检查邮箱是否已存在（在users表中）
-        email_check = db.execute(
-            text("SELECT id FROM users WHERE email = :email LIMIT 1"),
-            {"email": request.email}
-        )
-        if email_check.fetchone():
-            return {
-                "status": "error",
-                "message": f"Email '{request.email}' already exists",
-                "data": None
-            }
+        for table, label in (("users", "登录账号"), ("employees", "员工")):
+            exists = db.execute(
+                text(f"SELECT id FROM {table} WHERE email = :email LIMIT 1"),
+                {"email": request.email},
+            ).fetchone()
+            if exists:
+                return fail(f"邮箱 {request.email} 已被其他{label}使用")
 
-        updater_id = creator_id + 1 if creator_id is not None else None
-
-        sql = text("""
-            INSERT INTO employees (name, gender, birthday, phone, email, dept_code, department_name, position,
-                                  hire_date, confirmation_date, status, salary, education, approver_id,
-                                  creator_id, updater_id, created_at, updated_at)
-            VALUES (:name, :gender, :birthday, :phone, :email, :dept_code, :department_name, :position,
-                    :hire_date, :confirmation_date, :status, :salary, :education, :approver_id,
-                    :creator_id, :updater_id, :created_at, :updated_at)
-        """)
-
-        result = db.execute(sql, {
-            "name": request.name,
-            "gender": request.gender,
-            "birthday": parse_date(request.birthday),
-            "phone": request.phone,
-            "email": request.email,
-            "dept_code": request.dept_code,
-            "department_name": department_name,
-            "position": request.position,
-            "hire_date": parse_date(request.hire_date),
-            "confirmation_date": parse_date(request.confirmation_date),
-            "status": request.status,
-            "salary": request.salary,
-            "education": request.education,
-            "approver_id": request.approver_id,
-            "creator_id": creator_id,
-            "updater_id": updater_id,
-            "created_at": now,
-            "updated_at": now
-        })
-        db.commit()
-
-        new_id = result.lastrowid
-
-        # 自动创建用户账号
-        username = chinese_to_pinyin(request.name)
-        if not username:
-            username = f"user{new_id}"
-        
-        # 检查用户名是否已存在
-        check_result = db.execute(
-            text("SELECT id FROM users WHERE username = :username LIMIT 1"),
-            {"username": username}
-        )
-        existing_user = check_result.fetchone()
-        
-        if not existing_user:
-            # 创建密码哈希
-            initial_password = "123456"
-            truncated_password = initial_password[:72]
-            password_hash = bcrypt.hashpw(truncated_password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-            
-            # 获取角色值，默认为2（员工）
-            role_value = request.role if request.role is not None else 2
-            
-            # 插入用户数据
-            db.execute(
-                text("""
-                    INSERT INTO users (id, username, password, email, role, created_at, updated_at)
-                    VALUES (:id, :username, :password, :email, :role, :created_at, :updated_at)
-                """),
-                {
-                    "id": new_id,
-                    "username": username,
-                    "password": password_hash,
-                    "email": request.email,
-                    "role": role_value,
-                    "created_at": now,
-                    "updated_at": now
-                }
-            )
-            db.commit()
-
-        return {
-            "status": "ok",
-            "message": "Employee added successfully",
-            "data": {
-                "id": new_id,
+        # 员工与账号必须一起成功或一起失败：原先分两次 commit，不传邮箱时会
+        # 留下「员工已入库、账号创建失败」的半条数据
+        employee_result = db.execute(
+            text(
+                """
+                INSERT INTO employees
+                    (name, gender, birthday, phone, email, dept_code, department_name, position,
+                     hire_date, confirmation_date, resignation_date, status, salary, education,
+                     approver_id, creator_id, updater_id, created_at, updated_at)
+                VALUES
+                    (:name, :gender, :birthday, :phone, :email, :dept_code, :department_name, :position,
+                     :hire_date, :confirmation_date, :resignation_date, :status, :salary, :education,
+                     :approver_id, :creator_id, :updater_id, NOW(), NOW())
+                """
+            ),
+            {
                 "name": request.name,
                 "gender": request.gender,
-                "birthday": request.birthday,
+                "birthday": parse_date_strict(request.birthday, "birthday"),
                 "phone": request.phone,
                 "email": request.email,
                 "dept_code": request.dept_code,
                 "department_name": department_name,
                 "position": request.position,
-                "hire_date": request.hire_date,
-                "confirmation_date": request.confirmation_date,
+                "hire_date": parse_date_strict(request.hire_date, "hire_date"),
+                "confirmation_date": parse_date_strict(request.confirmation_date, "confirmation_date"),
+                "resignation_date": parse_date_strict(request.resignation_date, "resignation_date"),
                 "status": request.status,
                 "salary": request.salary,
                 "education": request.education,
-                "role": request.role if request.role is not None else 2,
+                "approver_id": request.approver_id,
                 "creator_id": creator_id,
-                "updater_id": updater_id,
+                # 原先写的是 creator_id + 1，凭空 +1 没有任何依据
+                "updater_id": creator_id,
+            },
+        )
+        employee_id = employee_result.lastrowid
+
+        def username_taken(candidate: str) -> bool:
+            return (
+                db.execute(
+                    text("SELECT id FROM users WHERE username = :username LIMIT 1"),
+                    {"username": candidate},
+                ).fetchone()
+                is not None
+            )
+
+        # 重名时加数字后缀，而不是像原先那样跳过建账号却谎报账号已创建
+        username = build_unique_username(request.name, employee_id, username_taken)
+        initial_password = generate_initial_password()
+        password_hash = bcrypt.hashpw(
+            truncate_for_bcrypt(initial_password), bcrypt.gensalt()
+        ).decode("utf-8")
+
+        user_result = db.execute(
+            text(
+                """
+                INSERT INTO users (username, password, email, role, created_at, updated_at)
+                VALUES (:username, :password, :email, :role, NOW(), NOW())
+                """
+            ),
+            {
                 "username": username,
-                "initial_password": "123456"
-            }
-        }
+                "password": password_hash,
+                "email": request.email,
+                "role": role_code,
+            },
+        )
+        user_id = user_result.lastrowid
 
+        db.execute(
+            text("UPDATE employees SET user_id = :user_id WHERE id = :id"),
+            {"user_id": user_id, "id": employee_id},
+        )
+        db.commit()
+
+        created = _fetch_employee(db, employee_id) or {}
+        # 仅创建时一次性返回，请前端提示用户妥善保存并尽快改密
+        created["initial_password"] = initial_password
+        return ok(created, "新增员工成功，已同时开通登录账号")
+
+    except ValueError as e:
+        db.rollback()
+        return fail(str(e))
     except SQLAlchemyError as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "新增员工")
     except Exception as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
-
-
-@router.get("/employees/admins")
-async def get_all_admins(db: Session = Depends(get_db)):
-    """获取所有管理员"""
-    try:
-        query = text("""
-            SELECT e.id, e.name, e.gender, e.phone, e.email,
-                   e.dept_code, e.department_name, e.position,
-                   e.status,
-                   u.role,
-                   r.role_id, r.role_name, r.role_code
-            FROM employees e
-            LEFT JOIN users u ON e.id = u.id
-            LEFT JOIN roles r ON u.role = r.role_id
-            WHERE u.role = 1
-            ORDER BY e.id DESC
-        """)
-        result = db.execute(query)
-        records = []
-        for row in result:
-            records.append({
-                "id": row.id,
-                "name": row.name,
-                "gender": row.gender,
-                "phone": row.phone,
-                "email": row.email,
-                "dept_code": row.dept_code,
-                "department_name": row.department_name,
-                "position": row.position,
-                "status": row.status,
-                "role": row.role,
-                "role_id": row.role_id,
-                "role_name": row.role_name,
-                "role_code": row.role_code
-            })
-        return {
-            "status": "ok",
-            "message": "Admins retrieved successfully",
-            "data": records
-        }
-    except SQLAlchemyError as e:
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
-    except Exception as e:
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "新增员工")
 
 
 # 修改员工
@@ -637,206 +400,173 @@ async def employees_update(
     id: int,
     request: EmployeeUpdateRequest,
     updater_id: Optional[int] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     try:
-        now = datetime.now()
+        existing = db.execute(
+            text("SELECT id, user_id, email FROM employees WHERE id = :id LIMIT 1"), {"id": id}
+        ).fetchone()
+        if existing is None:
+            return fail("员工不存在")
 
-        check_result = db.execute(text("SELECT COUNT(*) as count FROM employees WHERE id = :id"), {"id": id})
-        if check_result.fetchone().count == 0:
-            return {
-                "status": "ok",
-                "message": "Employee not found",
-                "data": None
-            }
+        # 只处理请求里显式出现的字段，从而支持把 approver_id 这类字段传 null 清空
+        changed = request.changed_fields()
+        role_code = changed.pop("role_code", None)
+        legacy_role_id = changed.pop("role_id", None)
 
-        department_name = None
-        if request.dept_code is not None:
-            department_name = get_department_by_code(db, request.dept_code)
-            if request.dept_code and not department_name:
-                return {
-                    "status": "error",
-                    "message": f"Department with code {request.dept_code} not found",
-                    "data": None
-                }
+        if role_code is None and legacy_role_id is not None:
+            role_record = db.execute(
+                text("SELECT role_code FROM roles WHERE id = :role_id LIMIT 1"),
+                {"role_id": legacy_role_id},
+            ).fetchone()
+            if role_record is None:
+                return fail(f"角色（roles.id={legacy_role_id}）不存在")
+            role_code = role_record.role_code
 
-        update_data = {
-            "name": request.name,
-            "gender": request.gender,
-            "birthday": parse_date(request.birthday) if request.birthday is not None else None,
-            "phone": request.phone,
-            "email": request.email,
-            "dept_code": request.dept_code,
-            "department_name": department_name,
-            "position": request.position,
-            "hire_date": parse_date(request.hire_date) if request.hire_date is not None else None,
-            "confirmation_date": parse_date(request.confirmation_date) if request.confirmation_date is not None else None,
-            "resignation_date": parse_date(request.resignation_date) if request.resignation_date is not None else None,
-            "status": request.status,
-            "salary": request.salary,
-            "education": request.education,
-            "updater_id": updater_id,
-            "updated_at": now,
-            "id": id
-        }
+        if "dept_code" in changed:
+            changed["department_name"] = _resolve_department(db, changed["dept_code"])
+        if "approver_id" in changed:
+            _validate_approver(db, changed["approver_id"], id)
+        if "email" in changed and changed["email"]:
+            conflict = db.execute(
+                text(
+                    "SELECT e.id FROM employees e WHERE e.email = :email AND e.id != :id LIMIT 1"
+                ),
+                {"email": changed["email"], "id": id},
+            ).fetchone()
+            if conflict:
+                return fail(f"邮箱 {changed['email']} 已被其他员工使用")
+            if existing.user_id is not None:
+                user_conflict = db.execute(
+                    text(
+                        "SELECT id FROM users WHERE email = :email AND id != :user_id LIMIT 1"
+                    ),
+                    {"email": changed["email"], "user_id": existing.user_id},
+                ).fetchone()
+                if user_conflict:
+                    return fail(f"邮箱 {changed['email']} 已被其他登录账号使用")
+        _validate_role_code(db, role_code)
 
-        set_clauses = []
-        values = {}
-        for key, value in update_data.items():
-            if value is not None and key != "id":
-                set_clauses.append(f"{key} = :{key}")
-                values[key] = value
+        for field in ("birthday", "hire_date", "confirmation_date", "resignation_date"):
+            if field in changed:
+                changed[field] = parse_date_strict(changed[field], field)
 
-        if not set_clauses:
-            return {
-                "status": "ok",
-                "message": "No data to update",
-                "data": None
-            }
+        # 非空字段不接受被清空
+        for field, value in list(changed.items()):
+            if value is None and field not in NULLABLE_FIELDS:
+                return fail(f"{field} 不能置空")
 
-        values["id"] = id
-        set_str = ", ".join(set_clauses)
-        sql = f"UPDATE employees SET {set_str} WHERE id = :id"
+        if not changed and role_code is None:
+            return fail("没有需要更新的字段")
 
-        db.execute(text(sql), values)
+        if changed:
+            # 转离职时自动补离职日期；恢复在职不强制清空（保留历史）
+            auto_resignation_date = (
+                changed.get("status") == EMPLOYEE_RESIGNED
+                and "resignation_date" not in changed
+            )
+            changed["updater_id"] = updater_id
+            set_parts = [f"{field} = :{field}" for field in changed]
+            if auto_resignation_date:
+                set_parts.append("resignation_date = COALESCE(resignation_date, CURDATE())")
+            set_sql = ", ".join(set_parts)
+            db.execute(
+                text(f"UPDATE employees SET {set_sql}, updated_at = NOW() WHERE id = :id"),
+                {**changed, "id": id},
+            )
+
+        # 员工邮箱变更时同步登录账号，避免两张表长期漂移
+        if "email" in changed and changed["email"] and existing.user_id is not None:
+            db.execute(
+                text(
+                    "UPDATE users SET email = :email, updated_at = NOW() WHERE id = :user_id"
+                ),
+                {"email": changed["email"], "user_id": existing.user_id},
+            )
+
+        # 角色落在账号上，通过 user_id 定位（原先按 email 更新，员工没邮箱就静默失效）
+        if role_code is not None:
+            if existing.user_id is None:
+                return fail("该员工没有关联的登录账号，无法修改角色")
+            db.execute(
+                text("UPDATE users SET role = :role, updated_at = NOW() WHERE id = :user_id"),
+                {"role": role_code, "user_id": existing.user_id},
+            )
+
         db.commit()
 
-        if request.role_id is not None:
-            role_result = db.execute(text("SELECT role_code FROM roles WHERE id = :role_id LIMIT 1"), {"role_id": request.role_id})
-            role_record = role_result.fetchone()
-            if role_record:
-                emp_result = db.execute(text("SELECT email FROM employees WHERE id = :id LIMIT 1"), {"id": id})
-                emp_record = emp_result.fetchone()
-                if emp_record and emp_record.email:
-                    db.execute(
-                        text("UPDATE users SET role = :role, updated_at = :updated_at WHERE email = :email"),
-                        {"role": role_record.role_code, "updated_at": now, "email": emp_record.email}
-                    )
-                    db.commit()
+        # 返回库里的真实值，而不是回显请求体
+        return ok(_fetch_employee(db, id), "修改员工成功")
 
-        select_result = db.execute(
-            text("""
-                SELECT e.id, e.name, e.gender,
-                       DATE_FORMAT(e.birthday, '%Y-%m-%d') as birthday,
-                       e.phone, e.email, e.dept_code,
-                       COALESCE(d.dept_name, e.department_name) as department_name,
-                       e.position,
-                       DATE_FORMAT(e.hire_date, '%Y-%m-%d') as hire_date,
-                       DATE_FORMAT(e.confirmation_date, '%Y-%m-%d') as confirmation_date,
-                       DATE_FORMAT(e.resignation_date, '%Y-%m-%d') as resignation_date,
-                       e.status, e.salary, e.education,
-                       r.id as role_id,
-                       u.role as role_code,
-                       e.creator_id, e.updater_id,
-                       DATE_FORMAT(e.created_at, '%Y-%m-%d %H:%i:%s') as created_at,
-                       DATE_FORMAT(e.updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
-                FROM employees e
-                LEFT JOIN departments d ON e.dept_code = d.dept_code
-                LEFT JOIN users u ON u.email = e.email
-                LEFT JOIN roles r ON u.role = r.role_code
-                WHERE e.id = :id LIMIT 1
-            """),
-            {"id": id}
-        )
-        record = select_result.fetchone()
-
-        return {
-            "status": "ok",
-            "message": "Employee updated successfully",
-            "data": {
-                "id": record.id,
-                "name": record.name,
-                "gender": record.gender,
-                "birthday": record.birthday,
-                "phone": record.phone,
-                "email": record.email,
-                "dept_code": record.dept_code,
-                "department_name": record.department_name,
-                "position": record.position,
-                "hire_date": record.hire_date,
-                "confirmation_date": record.confirmation_date,
-                "resignation_date": record.resignation_date,
-                "status": record.status,
-                "salary": record.salary,
-                "education": record.education,
-                "role_id": record.role_id,
-                "role_code": record.role_code,
-                "creator_id": record.creator_id,
-                "updater_id": record.updater_id,
-                "created_at": record.created_at,
-                "updated_at": record.updated_at
-            }
-        }
-
+    except ValueError as e:
+        db.rollback()
+        return fail(str(e))
     except SQLAlchemyError as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "修改员工")
     except Exception as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "修改员工")
 
 
-# 删除员工
+# 删除员工：默认软删除（转为离职），hard=true 才物理删除
 @router.delete("/employees/delete/{id}")
 async def employees_delete(
     id: int,
-    db: Session = Depends(get_db)
+    hard: bool = Query(False, description="true 时物理删除，并级联清理打卡/请假/加班记录"),
+    db: Session = Depends(get_db),
 ):
     try:
-        # Get the employee email before deleting
-        emp_result = db.execute(text("SELECT email FROM employees WHERE id = :id LIMIT 1"), {"id": id})
-        emp_record = emp_result.fetchone()
-        
-        if emp_record is None:
-            return {
-                "status": "ok",
-                "message": "Employee not found",
-                "data": None
-            }
-        
-        email = emp_record.email
-        
-        # Delete the employee record
-        result = db.execute(text("DELETE FROM employees WHERE id = :id"), {"id": id})
-        
-        # Also delete the associated user account
-        if email:
-            db.execute(text("DELETE FROM users WHERE email = :email"), {"email": email})
-        
+        existing = db.execute(
+            text("SELECT id, name, user_id, status FROM employees WHERE id = :id LIMIT 1"),
+            {"id": id},
+        ).fetchone()
+        if existing is None:
+            return fail("员工不存在")
+
+        subordinates = db.execute(
+            text("SELECT COUNT(*) as count FROM employees WHERE approver_id = :id"), {"id": id}
+        ).fetchone().count
+
+        if not hard:
+            if existing.status == EMPLOYEE_RESIGNED:
+                return fail("该员工已是离职状态")
+            db.execute(
+                text(
+                    """
+                    UPDATE employees
+                    SET status = :status,
+                        resignation_date = COALESCE(resignation_date, CURDATE()),
+                        updated_at = NOW()
+                    WHERE id = :id
+                    """
+                ),
+                {"status": EMPLOYEE_RESIGNED, "id": id},
+            )
+            db.commit()
+            message = "员工已转为离职状态，关联登录账号将无法登录"
+            if subordinates:
+                message += f"（仍是 {subordinates} 名员工的上级领导人，请及时改派）"
+            return ok({"id": id, "status": EMPLOYEE_RESIGNED, "hard": False}, message)
+
+        # 物理删除前拦住还挂着下属的情况：外键是 SET NULL，直接删会静默清空
+        # 别人的上级领导人
+        if subordinates:
+            return fail(
+                f"该员工还是 {subordinates} 名员工的上级领导人，请先改派后再删除"
+            )
+
+        # 打卡/请假/加班记录由外键 ON DELETE CASCADE 级联清理
+        db.execute(text("DELETE FROM employees WHERE id = :id"), {"id": id})
+        if existing.user_id is not None:
+            db.execute(text("DELETE FROM users WHERE id = :user_id"), {"user_id": existing.user_id})
         db.commit()
 
-        if result.rowcount == 0:
-            return {
-                "status": "ok",
-                "message": "Employee not found",
-                "data": None
-            }
-
-        return {
-            "status": "ok",
-            "message": "Employee deleted successfully",
-            "data": {"id": id}
-        }
+        return ok({"id": id, "hard": True}, "员工及其关联记录已删除")
 
     except SQLAlchemyError as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "删除员工")
     except Exception as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "删除员工")

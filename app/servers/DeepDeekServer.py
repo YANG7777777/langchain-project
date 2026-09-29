@@ -1,6 +1,5 @@
 from dotenv import load_dotenv
 import os
-from datetime import datetime
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
@@ -27,8 +26,13 @@ class DeepDeekServer:
                 base_url=self.base_url,
             )
             self.prompt = ChatPromptTemplate.from_messages([
-                ("system", "你是一个技术助手。"),
-                ("user", "{input}")
+                (
+                    "system",
+                    "你是人事考勤系统的 AI 助手，帮助用户理解请假、加班、打卡、"
+                    "部门组织、账号与员工信息等功能。"
+                    "回答简洁、准确，使用中文；不确定时请如实说明，不要编造系统不存在的功能。",
+                ),
+                ("user", "{input}"),
             ])
             self.parser = StrOutputParser()
         except Exception as e:
@@ -47,20 +51,6 @@ class DeepDeekServer:
                 formatted_prompt = self.prompt.invoke({"input": question})
                 model_response = self.model.invoke(formatted_prompt)
                 return self.parser.invoke(model_response)
-        except Exception as e:
-            print(f"调用失败: {e}")
-            raise
-
-    def query_stream(self, question: str):
-        if not self.model:
-            raise RuntimeError("模型未初始化")
-        
-        try:
-            formatted_prompt = self.prompt.invoke({"input": question})
-            for chunk in self.model.stream(formatted_prompt):
-                content = chunk.content
-                if content:
-                    yield content
         except Exception as e:
             print(f"调用失败: {e}")
             raise

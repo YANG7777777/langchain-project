@@ -1,28 +1,21 @@
-from fastapi import APIRouter, Depends
+"""部门管理。对齐员工模块的统一响应与异常处理。"""
+
 from typing import Optional
+
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
-from app.dependencies.database import get_db
 from sqlalchemy import text
-from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.dependencies.database import get_db
+from app.utils.response import fail, fail_internal, ok
 
 router = APIRouter(tags=["Departments"])
 
 
-class DepartmentResponse(BaseModel):
-    status: str = Field("ok", description="状态")
-    message: str = Field(..., description="状态描述")
-    data: Optional[dict] = Field(None, description="部门数据")
-
-
-class DepartmentListResponse(BaseModel):
-    status: str = Field("ok", description="状态")
-    message: str = Field(..., description="状态描述")
-    data: Optional[dict] = Field(None, description="部门列表")
-
-
 class DepartmentAddRequest(BaseModel):
-    dept_name: Optional[str] = Field(None, min_length=1, max_length=100, description="部门名称，不填则使用dept_code")
+    dept_name: Optional[str] = Field(None, min_length=1, max_length=100, description="部门名称，不填则使用 dept_code")
     dept_code: Optional[str] = Field(None, max_length=50, description="部门编码")
     parent_dept_code: Optional[str] = Field(None, max_length=50, description="上级部门编码")
 
@@ -33,31 +26,66 @@ class DepartmentUpdateRequest(BaseModel):
     parent_dept_code: Optional[str] = Field(None, max_length=50, description="上级部门编码")
 
 
-# 获取所有部门（支持按 id 和 dept_name 过滤）
+DEPT_COLUMNS = """
+    id, dept_name, dept_code, parent_id, parent_name, creator_id, updater_id,
+    DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as created_at,
+    DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
+"""
+
+
+def _row_to_dept(record) -> dict:
+    return {
+        "id": record.id,
+        "dept_name": record.dept_name,
+        "dept_code": record.dept_code,
+        "parent_id": record.parent_id,
+        "parent_name": record.parent_name,
+        "creator_id": record.creator_id,
+        "updater_id": record.updater_id,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+    }
+
+
+def _resolve_parent(db: Session, parent_dept_code: Optional[str]):
+    if parent_dept_code is None:
+        return None, None
+    parent = db.execute(
+        text("SELECT id, dept_name FROM departments WHERE dept_code = :code LIMIT 1"),
+        {"code": parent_dept_code},
+    ).fetchone()
+    if parent is None:
+        raise ValueError(f"上级部门编码 {parent_dept_code} 不存在")
+    return parent.id, parent.dept_name
+
+
+def _fetch_dept(db: Session, dept_id: int):
+    return db.execute(
+        text(f"SELECT {DEPT_COLUMNS} FROM departments WHERE id = :id LIMIT 1"),
+        {"id": dept_id},
+    ).fetchone()
+
+
 @router.get("/departments/all")
 async def departments_all(
     id: Optional[int] = None,
     dept_name: Optional[str] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     try:
         where_clauses = []
         params = {}
-
         if id is not None:
             where_clauses.append("d.id = :id")
             params["id"] = id
-
         if dept_name is not None:
             where_clauses.append("d.dept_name LIKE :dept_name")
             params["dept_name"] = f"%{dept_name}%"
 
-        where_sql = ""
-        if where_clauses:
-            where_sql = " WHERE " + " AND ".join(where_clauses)
-
-        result = db.execute(
-            text(f"""
+        where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+        records = db.execute(
+            text(
+                f"""
                 SELECT d.id, d.dept_name, d.dept_code, d.parent_id, d.parent_name,
                        d.creator_id, d.updater_id,
                        DATE_FORMAT(d.created_at, '%Y-%m-%d %H:%i:%s') as created_at,
@@ -65,453 +93,212 @@ async def departments_all(
                 FROM departments d
                 {where_sql}
                 ORDER BY d.id ASC
-            """),
-            params
-        )
-        records = result.fetchall()
-
-        dept_list = []
-        for record in records:
-            dept_list.append({
-                "id": record.id,
-                "dept_name": record.dept_name,
-                "dept_code": record.dept_code,
-                "parent_id": record.parent_id,
-                "parent_name": record.parent_name,
-                "creator_id": record.creator_id,
-                "updater_id": record.updater_id,
-                "created_at": record.created_at,
-                "updated_at": record.updated_at
-            })
-
-        return {
-            "status": "ok",
-            "message": "All departments retrieved successfully",
-            "data": {
-                "list": dept_list,
-                "total": len(dept_list)
-            }
-        }
-
+                """
+            ),
+            params,
+        ).fetchall()
+        dept_list = [_row_to_dept(r) for r in records]
+        return ok({"list": dept_list, "total": len(dept_list)}, "查询部门列表成功")
     except SQLAlchemyError as e:
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询部门列表")
     except Exception as e:
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询部门列表")
 
 
-# 获取部门详情
 @router.get("/departments/detail/{id}")
-async def departments_detail(
-    id: int,
-    db: Session = Depends(get_db)
-):
+async def departments_detail(id: int, db: Session = Depends(get_db)):
     try:
-        result = db.execute(
-            text("""
-                SELECT id, dept_name, dept_code, parent_id, parent_name, creator_id, updater_id,
-                       DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as created_at,
-                       DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
-                FROM departments WHERE id = :id LIMIT 1
-            """),
-            {"id": id}
-        )
-        record = result.fetchone()
-
+        record = _fetch_dept(db, id)
         if record is None:
-            return {
-                "status": "ok",
-                "message": "Department not found",
-                "data": None
-            }
-
-        return {
-            "status": "ok",
-            "message": "Department retrieved successfully",
-            "data": {
-                "id": record.id,
-                "dept_name": record.dept_name,
-                "dept_code": record.dept_code,
-                "parent_id": record.parent_id,
-                "parent_name": record.parent_name,
-                "creator_id": record.creator_id,
-                "updater_id": record.updater_id,
-                "created_at": record.created_at,
-                "updated_at": record.updated_at
-            }
-        }
-
+            return fail("部门不存在")
+        return ok(_row_to_dept(record), "查询部门详情成功")
     except SQLAlchemyError as e:
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询部门详情")
     except Exception as e:
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "查询部门详情")
 
 
-# 新增部门
 @router.post("/departments/add")
 async def departments_add(
     request: DepartmentAddRequest,
     creator_id: Optional[int] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     try:
-        from datetime import datetime
-        current_time = datetime.now()
-
-        if not request.dept_name and request.dept_code:
-            request.dept_name = request.dept_code
-
-        if not request.dept_name:
-            return {
-                "status": "error",
-                "message": "Department name or dept_code is required",
-                "data": None
-            }
+        dept_name = request.dept_name or request.dept_code
+        if not dept_name:
+            return fail("部门名称或部门编码至少填写一项")
 
         if request.dept_code:
-            check_result = db.execute(
-                text("SELECT id, dept_name FROM departments WHERE dept_code = :dept_code LIMIT 1"),
-                {"dept_code": request.dept_code}
-            )
-            existing_dept = check_result.fetchone()
-            if existing_dept:
-                parent_name = None
-                parent_id = None
-                if request.parent_dept_code is not None:
-                    parent_result = db.execute(
-                        text("SELECT id, dept_name FROM departments WHERE dept_code = :parent_dept_code LIMIT 1"),
-                        {"parent_dept_code": request.parent_dept_code}
-                    )
-                    parent_record = parent_result.fetchone()
-                    if parent_record:
-                        parent_id = parent_record.id
-                        parent_name = parent_record.dept_name
-                    else:
-                        return {
-                            "status": "error",
-                            "message": f"Parent department with code {request.parent_dept_code} not found",
-                            "data": None
-                        }
+            exists = db.execute(
+                text("SELECT id FROM departments WHERE dept_code = :code LIMIT 1"),
+                {"code": request.dept_code},
+            ).fetchone()
+            if exists:
+                return fail(f"部门编码 {request.dept_code} 已存在")
 
-                update_fields = []
-                update_values = {}
-                if request.dept_name and request.dept_name != existing_dept.dept_name:
-                    update_fields.append("dept_name = :dept_name")
-                    update_values["dept_name"] = request.dept_name
-                if parent_id is not None:
-                    update_fields.append("parent_id = :parent_id")
-                    update_values["parent_id"] = parent_id
-                if parent_name is not None:
-                    update_fields.append("parent_name = :parent_name")
-                    update_values["parent_name"] = parent_name
-                update_fields.append("updater_id = :updater_id")
-                update_fields.append("updated_at = :updated_at")
-                update_values["updater_id"] = creator_id
-                update_values["updated_at"] = current_time
-                update_values["dept_code"] = request.dept_code
+        name_exists = db.execute(
+            text("SELECT id FROM departments WHERE dept_name = :name LIMIT 1"),
+            {"name": dept_name},
+        ).fetchone()
+        if name_exists:
+            return fail(f"部门名称「{dept_name}」已存在")
 
-                if update_fields:
-                    update_sql = text(f"UPDATE departments SET {', '.join(update_fields)} WHERE dept_code = :dept_code")
-                    db.execute(update_sql, update_values)
-                    db.commit()
+        parent_id, parent_name = _resolve_parent(db, request.parent_dept_code)
 
-                return {
-                    "status": "ok",
-                    "message": "Department updated successfully",
-                    "data": {
-                        "id": existing_dept.id,
-                        "dept_name": request.dept_name or existing_dept.dept_name,
-                        "dept_code": request.dept_code,
-                        "parent_id": parent_id,
-                        "parent_name": parent_name
-                    }
-                }
-
-        if request.dept_name:
-            check_result = db.execute(
-                text("SELECT COUNT(*) as count FROM departments WHERE dept_name = :dept_name"),
-                {"dept_name": request.dept_name}
-            )
-            count = check_result.fetchone().count
-            if count > 0:
-                return {
-                    "status": "error",
-                    "message": f"Department name '{request.dept_name}' already exists",
-                    "data": None
-                }
-
-        parent_name = None
-        parent_id = None
-        if request.parent_dept_code is not None:
-            parent_result = db.execute(
-                text("SELECT id, dept_name FROM departments WHERE dept_code = :parent_dept_code LIMIT 1"),
-                {"parent_dept_code": request.parent_dept_code}
-            )
-            parent_record = parent_result.fetchone()
-            if parent_record:
-                parent_id = parent_record.id
-                parent_name = parent_record.dept_name
-            else:
-                return {
-                    "status": "error",
-                    "message": f"Parent department with code {request.parent_dept_code} not found",
-                    "data": None
-                }
-
-        updater_id = creator_id + 1 if creator_id is not None else None
-
-        sql = text("""
-            INSERT INTO departments (dept_name, dept_code, parent_id, parent_name, creator_id, updater_id, created_at, updated_at)
-            VALUES (:dept_name, :dept_code, :parent_id, :parent_name, :creator_id, :updater_id, :created_at, :updated_at)
-        """)
-
-        result = db.execute(sql, {
-            "dept_name": request.dept_name,
-            "dept_code": request.dept_code,
-            "parent_id": parent_id,
-            "parent_name": parent_name,
-            "creator_id": creator_id,
-            "updater_id": updater_id,
-            "created_at": current_time,
-            "updated_at": current_time
-        })
-        db.commit()
-
-        created_at_str = current_time.strftime("%Y-%m-%d %H:%M:%S")
-        updated_at_str = current_time.strftime("%Y-%m-%d %H:%M:%S")
-
-        return {
-            "status": "ok",
-            "message": "Department added successfully",
-            "data": {
-                "id": result.lastrowid,
-                "dept_name": request.dept_name,
+        result = db.execute(
+            text(
+                """
+                INSERT INTO departments
+                    (dept_name, dept_code, parent_id, parent_name, creator_id, updater_id, created_at, updated_at)
+                VALUES
+                    (:dept_name, :dept_code, :parent_id, :parent_name, :creator_id, :updater_id, NOW(), NOW())
+                """
+            ),
+            {
+                "dept_name": dept_name,
                 "dept_code": request.dept_code,
                 "parent_id": parent_id,
                 "parent_name": parent_name,
                 "creator_id": creator_id,
-                "updater_id": updater_id,
-                "created_at": created_at_str,
-                "updated_at": updated_at_str
-            }
-        }
-
+                "updater_id": creator_id,
+            },
+        )
+        db.commit()
+        created = _fetch_dept(db, result.lastrowid)
+        return ok(_row_to_dept(created) if created else {"id": result.lastrowid}, "新增部门成功")
+    except ValueError as e:
+        db.rollback()
+        return fail(str(e))
     except SQLAlchemyError as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "新增部门")
     except Exception as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "新增部门")
 
 
-# 修改部门
 @router.put("/departments/update/{id}")
 async def departments_update(
     id: int,
     request: DepartmentUpdateRequest,
     updater_id: Optional[int] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     try:
-        from datetime import datetime
-        current_time = datetime.now()
+        existing = db.execute(
+            text("SELECT id, dept_code FROM departments WHERE id = :id LIMIT 1"),
+            {"id": id},
+        ).fetchone()
+        if existing is None:
+            return fail("部门不存在")
 
         if request.dept_name:
-            check_result = db.execute(
-                text("SELECT COUNT(*) as count FROM departments WHERE dept_name = :dept_name AND id != :id"),
-                {"dept_name": request.dept_name, "id": id}
-            )
-            count = check_result.fetchone().count
-            if count > 0:
-                return {
-                    "status": "error",
-                    "message": f"Department name '{request.dept_name}' already exists",
-                    "data": None
-                }
+            conflict = db.execute(
+                text(
+                    "SELECT id FROM departments WHERE dept_name = :name AND id != :id LIMIT 1"
+                ),
+                {"name": request.dept_name, "id": id},
+            ).fetchone()
+            if conflict:
+                return fail(f"部门名称「{request.dept_name}」已存在")
 
         if request.dept_code:
-            check_result = db.execute(
-                text("SELECT COUNT(*) as count FROM departments WHERE dept_code = :dept_code AND id != :id"),
-                {"dept_code": request.dept_code, "id": id}
-            )
-            count = check_result.fetchone().count
-            if count > 0:
-                return {
-                    "status": "error",
-                    "message": f"Department code '{request.dept_code}' already exists",
-                    "data": None
-                }
+            conflict = db.execute(
+                text(
+                    "SELECT id FROM departments WHERE dept_code = :code AND id != :id LIMIT 1"
+                ),
+                {"code": request.dept_code, "id": id},
+            ).fetchone()
+            if conflict:
+                return fail(f"部门编码 {request.dept_code} 已存在")
 
-        parent_name = None
-        parent_id = None
+            if existing.dept_code and existing.dept_code != request.dept_code:
+                employee_count = db.execute(
+                    text("SELECT COUNT(*) as count FROM employees WHERE dept_code = :code"),
+                    {"code": existing.dept_code},
+                ).fetchone().count
+                if employee_count > 0:
+                    return fail(f"该部门下还有 {employee_count} 名员工，不能修改部门编码")
+
+        updates = {}
+        if request.dept_name is not None:
+            updates["dept_name"] = request.dept_name
+        if request.dept_code is not None:
+            updates["dept_code"] = request.dept_code
         if request.parent_dept_code is not None:
-            parent_result = db.execute(
-                text("SELECT id, dept_name FROM departments WHERE dept_code = :parent_dept_code LIMIT 1"),
-                {"parent_dept_code": request.parent_dept_code}
+            parent_id, parent_name = _resolve_parent(db, request.parent_dept_code)
+            updates["parent_id"] = parent_id
+            updates["parent_name"] = parent_name
+
+        if not updates:
+            return fail("没有需要更新的字段")
+
+        updates["updater_id"] = updater_id
+        set_sql = ", ".join(f"{field} = :{field}" for field in updates)
+        db.execute(
+            text(f"UPDATE departments SET {set_sql}, updated_at = NOW() WHERE id = :id"),
+            {**updates, "id": id},
+        )
+
+        # 部门改名时同步员工档案里冗余的 department_name
+        if request.dept_name:
+            db.execute(
+                text(
+                    """
+                    UPDATE employees e
+                    JOIN departments d ON d.dept_code = e.dept_code
+                    SET e.department_name = d.dept_name, e.updated_at = NOW()
+                    WHERE d.id = :id
+                    """
+                ),
+                {"id": id},
             )
-            parent_record = parent_result.fetchone()
-            if parent_record:
-                parent_id = parent_record.id
-                parent_name = parent_record.dept_name
-            else:
-                return {
-                    "status": "error",
-                    "message": f"Parent department with code {request.parent_dept_code} not found",
-                    "data": None
-                }
 
-        update_data = {
-            "dept_name": request.dept_name,
-            "dept_code": request.dept_code,
-            "parent_id": parent_id,
-            "parent_name": parent_name,
-            "updater_id": updater_id,
-            "updated_at": current_time,
-            "id": id
-        }
-
-        set_clauses = []
-        values = {}
-        for key, value in update_data.items():
-            if value is not None and key != "id":
-                set_clauses.append(f"{key} = :{key}")
-                values[key] = value
-
-        if not set_clauses:
-            return {
-                "status": "ok",
-                "message": "No data to update",
-                "data": None
-            }
-
-        values["id"] = id
-        set_str = ", ".join(set_clauses)
-        sql = f"UPDATE departments SET {set_str} WHERE id = :id"
-
-        result = db.execute(text(sql), values)
         db.commit()
-
-        if result.rowcount == 0:
-            return {
-                "status": "ok",
-                "message": "Department not found",
-                "data": None
-            }
-
-        updated_at_str = current_time.strftime("%Y-%m-%d %H:%M:%S")
-
-        select_result = db.execute(
-            text("""
-                SELECT id, dept_name, dept_code, parent_id, parent_name, creator_id, updater_id,
-                       DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as created_at
-                FROM departments WHERE id = :id LIMIT 1
-            """),
-            {"id": id}
-        )
-        record = select_result.fetchone()
-
-        return {
-            "status": "ok",
-            "message": "Department updated successfully",
-            "data": {
-                "id": record.id,
-                "dept_name": record.dept_name,
-                "dept_code": record.dept_code,
-                "parent_id": record.parent_id,
-                "parent_name": record.parent_name,
-                "creator_id": record.creator_id,
-                "updater_id": updater_id,
-                "created_at": record.created_at,
-                "updated_at": updated_at_str
-            }
-        }
-
+        return ok(_row_to_dept(_fetch_dept(db, id)), "修改部门成功")
+    except ValueError as e:
+        db.rollback()
+        return fail(str(e))
     except SQLAlchemyError as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "修改部门")
     except Exception as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "修改部门")
 
 
-# 删除部门
 @router.delete("/departments/delete/{id}")
-async def departments_delete(
-    id: int,
-    db: Session = Depends(get_db)
-):
+async def departments_delete(id: int, db: Session = Depends(get_db)):
     try:
-        check_result = db.execute(
+        existing = db.execute(
+            text("SELECT id, dept_name, dept_code FROM departments WHERE id = :id LIMIT 1"),
+            {"id": id},
+        ).fetchone()
+        if existing is None:
+            return fail("部门不存在")
+
+        sub_count = db.execute(
             text("SELECT COUNT(*) as count FROM departments WHERE parent_id = :id"),
-            {"id": id}
-        )
-        count = check_result.fetchone().count
+            {"id": id},
+        ).fetchone().count
+        if sub_count > 0:
+            return fail(f"该部门下还有 {sub_count} 个子部门，请先删除子部门")
 
-        if count > 0:
-            return {
-                "status": "error",
-                "message": f"Cannot delete department: {count} sub-department(s) exist",
-                "data": None
-            }
+        if existing.dept_code:
+            employee_count = db.execute(
+                text("SELECT COUNT(*) as count FROM employees WHERE dept_code = :code"),
+                {"code": existing.dept_code},
+            ).fetchone().count
+            if employee_count > 0:
+                return fail(f"该部门下还有 {employee_count} 名员工，请先调整这些员工的部门")
 
-        result = db.execute(text("DELETE FROM departments WHERE id = :id"), {"id": id})
+        db.execute(text("DELETE FROM departments WHERE id = :id"), {"id": id})
         db.commit()
-
-        if result.rowcount == 0:
-            return {
-                "status": "ok",
-                "message": "Department not found",
-                "data": None
-            }
-
-        return {
-            "status": "ok",
-            "message": "Department deleted successfully",
-            "data": {"id": id}
-        }
-
+        return ok({"id": id}, "删除部门成功")
     except SQLAlchemyError as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "删除部门")
     except Exception as e:
         db.rollback()
-        return {
-            "status": "error",
-            "message": f"Unexpected error: {str(e)}",
-            "data": None
-        }
+        return fail_internal(e, "删除部门")

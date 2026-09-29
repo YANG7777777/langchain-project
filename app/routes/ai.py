@@ -1,6 +1,5 @@
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import StreamingResponse
-import asyncio
 from sqlalchemy.orm import Session
 
 from app.schemas.models import DeepSeekResponse, DeepSeekRequest

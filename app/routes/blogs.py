@@ -1,189 +1,102 @@
+"""博客接口。对齐统一响应信封，不再把 SQL 异常原文返回前端。"""
+
 from fastapi import APIRouter, Depends
-from app.dependencies.database import get_db
 from sqlalchemy import text
-from app.schemas.models import BlogsResponse, BlogsListResponse, BlogsAddRequest, BlogsUpdateRequest, BlogsDeleteRequest
-from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.dependencies.database import get_db
+from app.schemas.models import BlogsAddRequest, BlogsListResponse, BlogsResponse, BlogsUpdateRequest
+from app.utils.response import fail, fail_internal, ok
 
 router = APIRouter(tags=["Blogs"])
 
-# 获取博客详情
+
 @router.get("/blogs/detail/{id}", response_model=BlogsResponse)
-async def blogs_check(
-    id: int,
-    db: Session = Depends(get_db)
-):
+async def blogs_check(id: int, db: Session = Depends(get_db)):
     try:
-        result = db.execute(text("SELECT * FROM blogs WHERE id = :id LIMIT 1"), {"id": id})
-        record = result.fetchone()
-
+        record = db.execute(
+            text("SELECT id, title, content FROM blogs WHERE id = :id LIMIT 1"),
+            {"id": id},
+        ).fetchone()
         if record is None:
-            return BlogsResponse(
-                status="ok",
-                message="Database connected, but no record found",
-                data=None
-            )
-        
-        return BlogsResponse(
-            status="ok",
-            message="Database connection successful",
-            data={"id": record.id, "title": record.title, "content": record.content}
+            return fail("博客不存在")
+        return ok(
+            {"id": record.id, "title": record.title, "content": record.content},
+            "查询博客详情成功",
         )
-
     except SQLAlchemyError as e:
-        return BlogsResponse(
-            status="error",
-            message=f"Database query failed: {str(e)}"
-        )
+        return fail_internal(e, "查询博客详情")
     except Exception as e:
-        return BlogsResponse(
-            status="error",
-            message=f"Unexpected error: {str(e)}"
-        )
+        return fail_internal(e, "查询博客详情")
 
 
-# 获取所有博客
 @router.get("/blogs/all", response_model=BlogsListResponse)
-async def blogs_all(
-    db: Session = Depends(get_db)
-):
+async def blogs_all(db: Session = Depends(get_db)):
     try:
-        result = db.execute(text("SELECT id, title, content FROM blogs"))
-        records = result.fetchall()
-
-        if not records:
-            return BlogsListResponse(
-                status="ok",
-                message="No blogs found",
-                data=None
-            )
-        
-        blog_list = [{"id": record.id, "title": record.title, "content": record.content} for record in records]
-        
-        return BlogsListResponse(
-            status="ok",
-            message="All blogs retrieved successfully",
-            data=blog_list
-        )
-
+        records = db.execute(text("SELECT id, title, content FROM blogs")).fetchall()
+        blog_list = [
+            {"id": record.id, "title": record.title, "content": record.content}
+            for record in records
+        ]
+        return ok(blog_list, "查询博客列表成功")
     except SQLAlchemyError as e:
-        return BlogsListResponse(
-            status="error",
-            message=f"Database query failed: {str(e)}"
-        )
+        return fail_internal(e, "查询博客列表")
     except Exception as e:
-        return BlogsListResponse(
-            status="error",
-            message=f"Unexpected error: {str(e)}"
-        )
+        return fail_internal(e, "查询博客列表")
 
 
-# 新增博客
 @router.post("/blogs/add", response_model=BlogsResponse)
-async def blogs_add(
-    request: BlogsAddRequest,
-    db: Session = Depends(get_db)
-):
+async def blogs_add(request: BlogsAddRequest, db: Session = Depends(get_db)):
     try:
-        import time
-        # current_time = int(time.time() * 1000)
-        
         result = db.execute(
-            text("INSERT INTO blogs (title, content, author) VALUES (:title, :content, :author)"),
-            {"title": request.title, "content": request.content, "author": "admin"}
+            text(
+                "INSERT INTO blogs (title, content, author) VALUES (:title, :content, :author)"
+            ),
+            {"title": request.title, "content": request.content, "author": "admin"},
         )
         db.commit()
-        
-        return BlogsResponse(
-            status="ok",
-            message="Blog added successfully",
-            data={"id": result.lastrowid, "title": request.title}
-        )
+        return ok({"id": result.lastrowid, "title": request.title}, "新增博客成功")
     except SQLAlchemyError as e:
         db.rollback()
-        return BlogsResponse(
-            status="error",
-            message=f"Database query failed: {str(e)}"
-        )
+        return fail_internal(e, "新增博客")
     except Exception as e:
         db.rollback()
-        return BlogsResponse(
-            status="error",
-            message=f"Unexpected error: {str(e)}"
-        )
+        return fail_internal(e, "新增博客")
 
 
-# 修改博客
 @router.put("/blogs/update/{id}", response_model=BlogsResponse)
-async def blogs_update(
-    id: int,
-    request: BlogsUpdateRequest,
-    db: Session = Depends(get_db)
-):
+async def blogs_update(id: int, request: BlogsUpdateRequest, db: Session = Depends(get_db)):
     try:
         result = db.execute(
             text("UPDATE blogs SET title = :title, content = :content WHERE id = :id"),
-            {"title": request.title, "content": request.content, "id": id}
+            {"title": request.title, "content": request.content, "id": id},
         )
-        db.commit()
-        
         if result.rowcount == 0:
-            return BlogsResponse(
-                status="ok",
-                message="Blog not found",
-                data=None
-            )
-        
-        return BlogsResponse(
-            status="ok",
-            message="Blog updated successfully",
-            data={"id": id, "title": request.title}
-        )
+            db.rollback()
+            return fail("博客不存在")
+        db.commit()
+        return ok({"id": id, "title": request.title}, "修改博客成功")
     except SQLAlchemyError as e:
         db.rollback()
-        return BlogsResponse(
-            status="error",
-            message=f"Database query failed: {str(e)}"
-        )
+        return fail_internal(e, "修改博客")
     except Exception as e:
         db.rollback()
-        return BlogsResponse(
-            status="error",
-            message=f"Unexpected error: {str(e)}"
-        )
+        return fail_internal(e, "修改博客")
 
 
-# 删除博客
 @router.delete("/blogs/delete/{id}", response_model=BlogsResponse)
-async def blogs_delete(
-    id: int,
-    db: Session = Depends(get_db)
-):
+async def blogs_delete(id: int, db: Session = Depends(get_db)):
     try:
         result = db.execute(text("DELETE FROM blogs WHERE id = :id"), {"id": id})
-        db.commit()
-        
         if result.rowcount == 0:
-            return BlogsResponse(
-                status="ok",
-                message="Blog not found",
-                data=None
-            )
-        
-        return BlogsResponse(
-            status="ok",
-            message="Blog deleted successfully",
-            data={"id": id}
-        )
+            db.rollback()
+            return fail("博客不存在")
+        db.commit()
+        return ok({"id": id}, "删除博客成功")
     except SQLAlchemyError as e:
         db.rollback()
-        return BlogsResponse(
-            status="error",
-            message=f"Database query failed: {str(e)}"
-        )
+        return fail_internal(e, "删除博客")
     except Exception as e:
         db.rollback()
-        return BlogsResponse(
-            status="error",
-            message=f"Unexpected error: {str(e)}"
-        )
+        return fail_internal(e, "删除博客")

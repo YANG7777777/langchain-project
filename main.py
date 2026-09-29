@@ -8,9 +8,9 @@ def create_app() -> FastAPI:
     init_crypto()
 
     _app = FastAPI(
-        description="LangChain RAG API with FastAPI",
+        description="HR 人事考勤 API，附带 LangChain 对话能力",
         version="0.1.0",
-        title="LangChain RAG API",
+        title="HR API",
         docs_url="/docs",
         redoc_url="/redoc",
     )
