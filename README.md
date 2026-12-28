@@ -6,9 +6,9 @@
 
 | 顺序 | 看什么 | 目的 |
 |------|--------|------|
-| ① | `main.py` | 应用怎么创建、挂了哪些路由 |
+| ① | `app/main.py` | 应用怎么创建、挂了哪些路由（根目录 `main.py` 只是启动入口） |
 | ② | `.env.example` | 依赖哪些配置（DB / JWT / CORS / AI） |
-| ③ | `app/constants.py` | 角色、状态等业务常量 |
+| ③ | `app/core/constants.py` | 角色、状态等业务常量 |
 | ④ | 浏览器打开 `/docs` | 直接看全部接口清单（比翻代码快） |
 
 跑起来后看 Swagger，比干读路由文件更直观：
@@ -18,12 +18,62 @@ uvicorn main:app --reload --port 8000
 # 打开 http://localhost:8000/docs
 ```
 
+### 目录结构
+
+按功能域聚合，域内再分层：
+
+```
+main.py                 # 启动入口
+app/
+├── main.py             # 应用工厂，注册各域路由
+├── models.py           # 汇总全部 ORM 模型（供 Alembic / init_db 使用）
+├── core/               # 与业务无关的公共能力
+│   ├── config.py       # 环境变量，只在这里读取
+│   ├── database.py     # engine / Base / get_db
+│   ├── security.py     # 密码哈希、JWT 签发与解析
+│   ├── crypto.py       # 登录密码的 RSA 加解密
+│   ├── auth.py         # 鉴权中间件、get_current_user
+│   ├── middleware.py   # CORS 等中间件注册
+│   ├── errors.py       # BusinessError、handle_errors
+│   ├── response.py     # ok() / fail() / page()
+│   ├── validators.py   # 通用校验
+│   └── constants.py    # 角色、状态等业务常量
+└── features/
+    ├── auth/           # 登录、退出、公钥
+    ├── users/          # 账号
+    ├── roles/          # 角色
+    ├── permissions/    # 菜单与角色授权
+    ├── departments/    # 部门
+    ├── employees/      # 员工
+    ├── clock_records/  # 打卡
+    ├── leave/          # 请假
+    ├── overtime/       # 加班
+    ├── ai/             # AI 对话
+    └── blogs/          # 博客
+```
+
+每个域内的文件和职责：
+
+| 文件 | 做什么 | 不做什么 |
+|------|--------|----------|
+| `router.py` | 解析请求、调 service、包装响应、`Depends` 注入 | 不操作数据库、不写业务规则 |
+| `service.py` | 业务规则、协调多个 repository、提交事务 | 不感知 Request / Response |
+| `repository.py` | 封装 SQL 查询与写入 | 不提交事务、不调用 service、不含业务决策 |
+| `schemas.py` | Pydantic 入参 / 出参 | 不导入 service / router |
+| `models.py` | ORM 模型 | 不导入 service / router |
+
+约定：
+
+- 业务校验不通过时，service 抛 `BusinessError("提示文案")`，由路由上的 `@handle_errors` 统一回滚并转成响应。
+- 需要别的域的数据时，service 可以导入对方的 service 或 repository；repository 之间互不导入。
+- `auth` 没有自己的表，`blogs` 没有 ORM 模型，所以没有对应文件。
+
 ### 数据库迁移（Alembic）
 
 项目使用 Alembic 管理 SQLAlchemy 模型对应的数据库结构。模型元数据来自：
 
-- `app/models/hr.py`
-- `app/models/conversation.py`
+- 各功能域的 `app/features/<域>/models.py`
+- `app/models.py` 负责汇总，**新增模型后要在这里导入**，否则 Alembic 检测不到
 
 迁移脚本保存在 `alembic/versions/`，数据库会用 `alembic_version` 表记录当前已经执行到的版本。
 迁移文件名格式已经配置为 `YYYYMMDD_HHMM_版本号_描述.py`。
@@ -39,20 +89,18 @@ pip install -r requirements.txt
 
 cp .env.example .env
 # 编辑 .env，至少填写 DATABASE_URL 和 JWT_SECRET_KEY
+# JWT_SECRET_KEY 用随机值：python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
+
+`.env`、`app/core/*.pem`、`migrations/backup_*.sql` 都含敏感信息，已被 git 忽略，不要提交。RSA 密钥对缺失时，
+应用启动会自动生成。
 
 以下命令使用项目虚拟环境中的 Alembic。如果已经执行了 `source venv/bin/activate`，也可以把
 `venv/bin/alembic` 简写为 `alembic`。
 
 #### 2. 新数据库初始化
 
-如果数据库是空的，在空数据库上根据当前 ORM 模型生成第一份迁移：
-
-```bash
-venv/bin/alembic revision --autogenerate -m "initial schema"
-```
-
-生成后先检查 `alembic/versions/` 中的脚本，确认表、字段、索引和外键符合预期，再执行：
+在空数据库上直接执行，基线迁移会建出全部表：
 
 ```bash
 venv/bin/alembic upgrade head
@@ -60,29 +108,19 @@ venv/bin/alembic upgrade head
 
 `upgrade head` 会按顺序执行所有迁移，并创建 `alembic_version` 记录当前版本。
 
-#### 3. 已有数据库建立迁移基线
+例外：`blogs` 是历史遗留表，没有 ORM 模型，不归 Alembic 管理（见 `alembic/env.py` 的 `UNMANAGED_TABLES`），
+新环境需要博客功能时要自行建表。
 
-如果数据库已经有业务表和数据，不要在这个库上直接生成并应用完整的初始迁移，否则可能重复建表。
-建议先在一个空的临时数据库上生成并检查完整的 `initial schema` 迁移，再把该迁移文件提交到项目：
+#### 3. 已有数据库接入迁移
 
-```bash
-# 确认 .env 的 DATABASE_URL 指向空的临时数据库
-venv/bin/alembic revision --autogenerate -m "initial schema"
-```
+同样执行 `venv/bin/alembic upgrade head`。基线迁移会跳过已存在的表，只补缺失的表并登记版本，不改动原有结构和数据。
 
-将 `.env` 的 `DATABASE_URL` 切回已有数据库后，确认其表结构与初始迁移一致，再登记版本：
-
-```bash
-venv/bin/alembic stamp <初始迁移版本号>
-```
-
-`stamp` 只更新 `alembic_version`，不会执行建表或改表。若已有库和初始迁移存在差异，先备份并通过
-经过检查的迁移脚本对齐结构；不要直接 stamp 掩盖差异。完成基线后，新环境执行 `upgrade head`
-即可从空库按迁移历史建表。
+基线不会对齐已有表的差异（例如索引名）。可以用 `venv/bin/alembic check` 查看差异，需要对齐时先备份，再生成
+新的迁移并人工检查。
 
 #### 4. 记录后续模型修改
 
-修改 `app/models/` 中的模型后，生成新的迁移文件：
+修改 `app/features/<域>/models.py` 中的模型后，生成新的迁移文件：
 
 ```bash
 venv/bin/alembic revision --autogenerate -m "add employee position"
@@ -123,39 +161,40 @@ venv/bin/alembic upgrade head --sql
 
 ```
 请求
- → middleware（CORS）
- → routes（接口）
- → dependencies/auth、database（鉴权 / 拿 DB）
- → models（表）+ schemas（入参校验）
- → utils/response（统一返回）
+ → core/middleware、core/auth（CORS / 鉴权）
+ → features/<域>/router（接口，schemas 校验入参）
+ → features/<域>/service（业务规则、事务）
+ → features/<域>/repository（SQL）
+ → core/response（统一返回）
 ```
 
 重点文件：
 
-- `app/dependencies/middleware.py` — CORS  
-- `app/dependencies/auth.py` — JWT 鉴权  
-- `app/dependencies/database.py` / `app/db/*` — 数据库连接  
-- `app/utils/response.py` — `ok()` / `fail()` / `page()`  
-- `app/utils/jwt_utils.py`、`password.py` — 登录相关工具  
+- `app/core/middleware.py` — CORS  
+- `app/core/auth.py` — JWT 鉴权  
+- `app/core/database.py` — 数据库连接  
+- `app/core/errors.py` — 业务错误与统一异常处理  
+- `app/core/response.py` — `ok()` / `fail()` / `page()`  
+- `app/core/security.py` — 密码哈希、JWT 工具  
 
 ## 3. 选一条主业务线吃透（最重要）
 
-别一上来把所有 `routes` 扫完。建议按前端菜单对应读：
+别一上来把所有 `features` 扫完。建议按前端菜单对应读：
 
 **推荐第一条线：登录 → 员工 → 部门**
 
-1. `app/routes/login.py` — 登录发 token
-2. `app/routes/userInfo.py` — 员工 CRUD（核心业务）  
-3. `app/schemas/employee.py` — 入参校验长什么样  
-4. `app/models/hr.py` — 表结构/ORM  
+1. `app/features/auth/` — 登录发 token  
+2. `app/features/employees/router.py` → `service.py` → `repository.py` — 员工 CRUD（核心业务）  
+3. `app/features/employees/schemas.py` — 入参校验长什么样  
+4. `app/features/employees/models.py` — 表结构/ORM  
 
-读懂这一条后，再平行看：
+读懂这一条后，再平行看（都在 `app/features/` 下）：
 
-- 账号：`user.py`  
-- 角色权限：`roles.py`、`permission.py`  
-- 考勤：`clock_records.py`、`ask_leave.py`、`overtime_requests.py`  
-- AI：`ai.py` + `app/servers/DeepDeekServer.py`（可最后看，和 HR 主线相对独立）  
-- `blogs.py` — 偏早期/旁路模块，优先级最低  
+- 账号：`users/`  
+- 角色权限：`roles/`、`permissions/`  
+- 考勤：`clock_records/`、`leave/`、`overtime/`  
+- AI：`ai/`（可最后看，和 HR 主线相对独立）  
+- `blogs/` — 偏早期/旁路模块，优先级最低  
 
 ## 4. 辅助材料怎么用
 
@@ -168,11 +207,11 @@ venv/bin/alembic upgrade head --sql
 
 ## 5. 实用读法建议
 
-1. **以接口为中心**：在 `/docs` 点一个接口，再跳到对应 `routes` 文件。  
+1. **以接口为中心**：在 `/docs` 点一个接口，再跳到对应域的 `router.py`。  
 2. **跟着前端点**：你已经有 `react-ts-redux`，从前端点「员工管理」→ 看 Network 路径 → 回后端同名路由，理解最快。  
 3. **先忽略细节实现**：第一次读跳过校验边角、拼音用户名等，先抓住「入参 → 查库/写库 → 返回」。  
 4. **AI 部分单独一块**：HR CRUD 和 LangChain 对话几乎是两条线，别混着一起啃。
 
 ---
 
-**最短路径一句话**：`main.py` → `/docs` → `login.py` → `userInfo.py` + `models/hr.py` → 其余考勤路由；审计报告当注释书翻。
+**最短路径一句话**：`app/main.py` → `/docs` → `features/auth` → `features/employees` → 其余考勤模块；审计报告当注释书翻。

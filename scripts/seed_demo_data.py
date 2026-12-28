@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.db.connection import engine  # noqa: E402
+from app.core.database import engine  # noqa: E402
 
 PASSWORD_PLAIN = "123456"
 PASSWORD_HASH = bcrypt.hashpw(PASSWORD_PLAIN.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")

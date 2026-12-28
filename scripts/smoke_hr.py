@@ -8,6 +8,12 @@
 用法：
   ./venv/bin/uvicorn main:app --port 8010    # 另开一个终端
   ./venv/bin/python scripts/smoke_hr.py
+
+说明：
+  * 会往 .env 指向的数据库写数据，只操作自己创建的部门 / 角色 / 员工，结束后全部删除，
+    不改动已有数据。默认只允许本机数据库，确需连远程测试库时设置 SMOKE_ALLOW_REMOTE=1。
+  * 用 .env 里的 JWT_SECRET_KEY 自行签发 token，所以服务端必须使用同一份 .env。
+  * 库里至少要有 role_code=1（管理员）和 role_code=2（员工）两个角色。
 """
 
 import os
@@ -24,11 +30,22 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 load_dotenv(os.path.join(ROOT, ".env"))
 
+from app.core.security import create_access_token  # noqa: E402
+
 engine = create_engine(os.getenv("DATABASE_URL"), connect_args={"connect_timeout": 5})
-client = httpx.Client(base_url=BASE, timeout=20)
+if engine.url.host not in ("localhost", "127.0.0.1", "::1") and os.getenv("SMOKE_ALLOW_REMOTE") != "1":
+    sys.exit(f"数据库 {engine.url.host} 不在本机，已中止。确认是测试库后设置 SMOKE_ALLOW_REMOTE=1 再运行。")
+
+TOKEN = create_access_token({"sub": "smoke", "user_id": "0", "role": "0"})
+client = httpx.Client(
+    base_url=BASE, timeout=20, headers={"Authorization": f"Bearer {TOKEN}"}
+)
+RUN_ID = int(time.time())
 
 passed, failed = 0, 0
 created_employees: list[int] = []
+created_departments: list[int] = []
+created_roles: list[int] = []
 
 
 def check(label: str, condition: bool, detail: str = "") -> bool:
@@ -60,25 +77,32 @@ def db_one(sql: str, params: dict | None = None):
 
 
 def unique_email(tag: str) -> str:
-    return f"smoke_{tag}_{int(time.time())}@example.com"
+    return f"smoke_{tag}_{RUN_ID}@example.com"
 
 
 def main() -> int:
-    section("0. 服务可用性")
-    health = api("GET", "/departments/all")
-    if not check("服务可访问", health.get("status") == "ok", str(health)[:200]):
+    section("0. 服务可用性与鉴权")
+    try:
+        anonymous = httpx.get(f"{BASE}/departments/all", timeout=20)
+    except httpx.HTTPError as exc:
+        check("服务可访问", False, str(exc))
         print("\n服务没起来，先执行：./venv/bin/uvicorn main:app --port 8010")
         return 1
+    check("未登录访问被拒（HTTP 401）", anonymous.status_code == 401, str(anonymous.status_code))
 
-    # 选一个没有子部门的叶子部门，这样第 13 节校验的是「部门下有员工」而不是
-    # 先被「还有子部门」拦掉
-    parent_ids = {d["parent_id"] for d in health["data"]["list"] if d["parent_id"]}
-    dept_code = None
-    for dept in health["data"]["list"]:
-        if dept["dept_code"] and dept["id"] not in parent_ids:
-            dept_code = dept["dept_code"]
-            break
-    check("库里存在可用的叶子部门", dept_code is not None)
+    health = api("GET", "/departments/all")
+    if not check("带 token 可访问", health.get("status") == "ok", str(health)[:200]):
+        print("\n确认服务端与本脚本使用同一份 .env（JWT_SECRET_KEY 和 DATABASE_URL）")
+        return 1
+
+    # 用自己建的部门，避免第 13 节的删除测试碰到真实部门
+    dept_code = f"SMOKE{RUN_ID}"
+    dept_resp = api("POST", "/departments/add",
+                    json={"dept_name": f"冒烟部门{RUN_ID}", "dept_code": dept_code})
+    if not check("新增测试部门成功", dept_resp.get("status") == "ok", str(dept_resp)[:200]):
+        return 1
+    dept_id = dept_resp["data"]["id"]
+    created_departments.append(dept_id)
 
     section("1. 新增员工（含自动开通账号 + user_id 回填）")
     manager_email = unique_email("mgr")
@@ -99,8 +123,9 @@ def main() -> int:
     )
     check("新增主管成功", manager.get("status") == "ok", str(manager)[:300])
     manager_id = (manager.get("data") or {}).get("id")
-    if manager_id:
-        created_employees.append(manager_id)
+    if not manager_id:
+        return 1
+    created_employees.append(manager_id)
 
     check("返回了自动生成的用户名", bool((manager.get("data") or {}).get("username")),
           str(manager.get("data", {}).get("username")))
@@ -129,8 +154,9 @@ def main() -> int:
     )
     check("新增员工成功", staff.get("status") == "ok", str(staff)[:300])
     staff_id = (staff.get("data") or {}).get("id")
-    if staff_id:
-        created_employees.append(staff_id)
+    if not staff_id:
+        return 1
+    created_employees.append(staff_id)
     check("上级领导人已设置", (staff.get("data") or {}).get("approver_id") == manager_id)
     check("上级领导人姓名已带出", (staff.get("data") or {}).get("approver_name") == "冒烟主管")
     check("默认在职", (staff.get("data") or {}).get("status") == 1)
@@ -364,8 +390,11 @@ def main() -> int:
     check("用户列表带出关联员工",
           any(u.get("employee_id") for u in users["data"]["list"]))
 
-    su = db_one("SELECT id FROM users WHERE role = 0 LIMIT 1")
-    if su:
+    # 只有一个超管时才能测：有多个时下面的请求会真的生效，把真实超管降级并删除
+    su = db_one("SELECT MIN(id) AS id, COUNT(*) AS total FROM users WHERE role = 0")
+    if su.total != 1:
+        print(f"  SKIP  最后一个超管的保护（当前有 {su.total} 个超管）")
+    else:
         demote = api("PUT", f"/users/update/{su.id}", json={"role": 2})
         check("最后一个超管不能降级", demote.get("status") == "error", str(demote)[:200])
         drop = api("DELETE", f"/users/delete/{su.id}")
@@ -400,13 +429,11 @@ def main() -> int:
         created_employees.remove(staff_id)
 
     section("13. 部门删除保护（新增的 RESTRICT 外键）")
-    dept = db_one("SELECT id FROM departments WHERE dept_code = :c", {"c": dept_code})
-    if dept:
-        blocked_dept = api("DELETE", f"/departments/delete/{dept.id}")
-        check("部门下有员工时禁止删除", blocked_dept.get("status") == "error",
-              str(blocked_dept)[:200])
-        check("提示可读、非外键报错",
-              "员工" in str(blocked_dept.get("message", "")), str(blocked_dept)[:200])
+    blocked_dept = api("DELETE", f"/departments/delete/{dept_id}")
+    check("部门下有员工时禁止删除", blocked_dept.get("status") == "error",
+          str(blocked_dept)[:200])
+    check("提示可读、非外键报错",
+          "员工" in str(blocked_dept.get("message", "")), str(blocked_dept)[:200])
 
     section("14. 菜单与权限")
     menus = api("GET", "/menus/all")
@@ -414,21 +441,28 @@ def main() -> int:
     current_menus = api("GET", "/menus/current", params={"user_id": (manager.get("data") or {}).get("user_id")})
     check("按用户查菜单成功", current_menus.get("status") == "ok", str(current_menus)[:200])
 
-    role_row = db_one("SELECT id FROM roles WHERE role_code = 1 LIMIT 1")
-    menu_rows = None
+    # 分配权限是整体覆盖，所以用临时角色测试，不动真实角色的授权
+    max_code = db_one("SELECT COALESCE(MAX(role_code), 0) AS code FROM roles").code
+    role = api("POST", "/roles/add",
+               json={"role_name": f"冒烟角色{RUN_ID}", "role_code": max_code + 1})
+    check("新增测试角色成功", role.get("status") == "ok", str(role)[:200])
+    role_id = (role.get("data") or {}).get("id")
+    if role_id:
+        created_roles.append(role_id)
     with engine.connect() as conn:
         menu_rows = [r.id for r in conn.execute(text("SELECT id FROM menus ORDER BY id LIMIT 3"))]
-    if role_row and menu_rows:
+    if role_id and menu_rows:
         assigned = api("POST", "/permissions/assign",
-                       json={"role_id": role_row.id, "menu_ids": menu_rows + menu_rows})
+                       json={"role_id": role_id, "menu_ids": menu_rows + menu_rows})
         check("批量分配权限成功", assigned.get("status") == "ok", str(assigned)[:200])
         check("重复 menu_id 已去重",
               (assigned.get("data") or {}).get("menu_count") == len(menu_rows),
               str(assigned.get("data")))
         bad_assign = api("POST", "/permissions/assign",
-                         json={"role_id": role_row.id, "menu_ids": [999999]})
+                         json={"role_id": role_id, "menu_ids": [999999]})
         check("不存在的菜单被拒", bad_assign.get("status") == "error", str(bad_assign)[:200])
-        api("POST", "/permissions/assign", json={"role_id": role_row.id, "menu_ids": []})
+    elif not menu_rows:
+        print("  SKIP  分配权限（库里没有菜单）")
 
     section("15. 登录")
     login_bad = api("POST", "/login", json={"username": "no_such_user_xyz", "password": "123456"})
@@ -437,7 +471,11 @@ def main() -> int:
           login_bad.get("message") == "用户名或密码错误", str(login_bad.get("message")))
 
     manager_username = (manager.get("data") or {}).get("username")
-    login_ok = api("POST", "/login", json={"username": manager_username, "password": "123456"})
+    # 初始密码是随机生成的，只在新增员工的响应里返回一次
+    initial_password = (manager.get("data") or {}).get("initial_password")
+    check("返回了初始密码", bool(initial_password))
+    login_ok = api("POST", "/login",
+                   json={"username": manager_username, "password": initial_password or ""})
     check("新员工可用初始密码登录", login_ok.get("status") == "ok", str(login_ok)[:200])
     if login_ok.get("status") == "ok":
         check("登录返回 token", bool(login_ok["data"].get("token")))
@@ -449,9 +487,16 @@ def main() -> int:
 
 def cleanup() -> None:
     section("清理测试数据")
-    for employee_id in list(created_employees):
+    # 后建的先删：下属没删掉时上级不允许删除，部门要等员工删完
+    for employee_id in reversed(created_employees):
         result = api("DELETE", f"/employees/delete/{employee_id}", params={"hard": True})
-        print(f"  删除员工 {employee_id}: {result.get('message')}")
+        check(f"删除员工 {employee_id}", result.get("status") == "ok", str(result)[:200])
+    for role_id in created_roles:
+        result = api("DELETE", f"/roles/delete/{role_id}")
+        check(f"删除角色 {role_id}", result.get("status") == "ok", str(result)[:200])
+    for dept_id in created_departments:
+        result = api("DELETE", f"/departments/delete/{dept_id}")
+        check(f"删除部门 {dept_id}", result.get("status") == "ok", str(result)[:200])
 
 
 if __name__ == "__main__":

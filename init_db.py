@@ -23,10 +23,10 @@
 
 import sys
 
-from app.db.connection import engine
-from app.models.conversation import Conversation
-from app.models.hr import (
+from app.core.database import engine
+from app.models import (
     ClockRecord,
+    Conversation,
     Department,
     Employee,
     LeaveApplication,

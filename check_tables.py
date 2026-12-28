@@ -1,21 +1,17 @@
-from sqlalchemy import create_engine, text
-import os
-from dotenv import load_dotenv
+"""列出当前数据库里的所有表（只读）。连接信息取自 .env 的 DATABASE_URL。"""
 
-load_dotenv()
+from sqlalchemy import text
 
-DATABASE_URL = os.getenv("DATABASE_URL", "mysql+pymysql://root:***REMOVED_DB_PASSWORD***@localhost:3306/myBlog")
-
-engine = create_engine(DATABASE_URL)
+from app.core.database import engine
 
 with engine.connect() as conn:
-    result = conn.execute(text("SHOW TABLES"))
-    tables = result.fetchall()
-    print("myBlog 数据库中的表：")
-    for table in tables:
-        print(f"  - {table[0]}")
-    
-    if tables:
-        print(f"\n共 {len(tables)} 个表")
-    else:
-        print("\n数据库中没有表")
+    tables = conn.execute(text("SHOW TABLES")).fetchall()
+
+print(f"{engine.url.database} 数据库中的表：")
+for table in tables:
+    print(f"  - {table[0]}")
+
+if tables:
+    print(f"\n共 {len(tables)} 个表")
+else:
+    print("\n数据库中没有表")

@@ -75,6 +75,13 @@ venv.bak/
 /logs/
 .mypy_cache/
 
-# RSA 私钥勿入库；公钥可保留便于前端联调
-app/utils/rsa_private_key.pem
+# RSA 密钥对勿入库：缺失时应用启动会自动生成，前端通过 /login/public-key 获取公钥
+app/core/rsa_private_key.pem
+app/core/rsa_public_key.pem
 
+# 数据库备份含真实账号和员工信息，勿入库
+migrations/backup_*.sql
+
+
+# 本地 SQLite 数据，勿入库
+*.db
