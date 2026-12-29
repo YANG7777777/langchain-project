@@ -13,7 +13,7 @@
 --
 -- 执行（--default-character-set 必须显式指定，否则本文件里的中文 COMMENT
 -- 会被 mysql 客户端按 latin1 导入而变成乱码）：
---   mysql --default-character-set=utf8mb4 -u root -p myBlog < migrations/001_fix_hr_schema.sql
+--   mysql --default-character-set=utf8mb4 -u root -p admin_system < migrations/001_fix_hr_schema.sql
 --
 -- 注意：MySQL 的 ADD COLUMN / ADD CONSTRAINT 不支持 IF NOT EXISTS，
 --       本脚本只能执行一次，重复执行会因对象已存在而报错。

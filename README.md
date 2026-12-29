@@ -48,8 +48,7 @@ app/
     ├── clock_records/  # 打卡
     ├── leave/          # 请假
     ├── overtime/       # 加班
-    ├── ai/             # AI 对话
-    └── blogs/          # 博客
+    └── ai/             # AI 对话
 ```
 
 每个域内的文件和职责：
@@ -66,7 +65,7 @@ app/
 
 - 业务校验不通过时，service 抛 `BusinessError("提示文案")`，由路由上的 `@handle_errors` 统一回滚并转成响应。
 - 需要别的域的数据时，service 可以导入对方的 service 或 repository；repository 之间互不导入。
-- `auth` 没有自己的表，`blogs` 没有 ORM 模型，所以没有对应文件。
+- `auth` 没有自己的表，所以没有 `models.py`。
 
 ### 数据库迁移（Alembic）
 
@@ -108,15 +107,12 @@ venv/bin/alembic upgrade head
 
 `upgrade head` 会按顺序执行所有迁移，并创建 `alembic_version` 记录当前版本。
 
-例外：`blogs` 是历史遗留表，没有 ORM 模型，不归 Alembic 管理（见 `alembic/env.py` 的 `UNMANAGED_TABLES`），
-新环境需要博客功能时要自行建表。
-
 #### 3. 已有数据库接入迁移
 
-同样执行 `venv/bin/alembic upgrade head`。基线迁移会跳过已存在的表，只补缺失的表并登记版本，不改动原有结构和数据。
+同样执行 `venv/bin/alembic upgrade head`。基线迁移会跳过已存在的表，只补缺失的表并登记版本。
 
-基线不会对齐已有表的差异（例如索引名）。可以用 `venv/bin/alembic check` 查看差异，需要对齐时先备份，再生成
-新的迁移并人工检查。
+后续迁移会删除废弃的 `blogs` 表，并把旧库的索引名、外键和注释对齐到模型，所以执行前先备份。完成后用
+`venv/bin/alembic check` 确认，正常应显示 `No new upgrade operations detected.`。
 
 #### 4. 记录后续模型修改
 
@@ -194,7 +190,6 @@ venv/bin/alembic upgrade head --sql
 - 角色权限：`roles/`、`permissions/`  
 - 考勤：`clock_records/`、`leave/`、`overtime/`  
 - AI：`ai/`（可最后看，和 HR 主线相对独立）  
-- `blogs/` — 偏早期/旁路模块，优先级最低  
 
 ## 4. 辅助材料怎么用
 

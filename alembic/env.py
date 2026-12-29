@@ -28,14 +28,6 @@ if not database_url:
 config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 target_metadata = Base.metadata
 
-# 库里存在但没有 ORM 模型的表。不排除的话，autogenerate 会认为它们已被删除，
-# 生成 drop_table 语句。
-UNMANAGED_TABLES = {"blogs"}
-
-
-def include_object(obj, name, type_, reflected, compare_to):
-    return not (type_ == "table" and name in UNMANAGED_TABLES)
-
 
 # other values from the config, defined by the needs of env.py,
 # can be acquired:
@@ -62,7 +54,6 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
-        include_object=include_object,
     )
 
     with context.begin_transaction():
@@ -87,7 +78,6 @@ def run_migrations_online() -> None:
             connection=connection,
             target_metadata=target_metadata,
             compare_type=True,
-            include_object=include_object,
         )
 
         with context.begin_transaction():

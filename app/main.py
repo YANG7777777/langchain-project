@@ -6,7 +6,6 @@ from app.core.crypto import init_crypto
 from app.core.middleware import add_middlewares
 from app.features.ai.router import router as ai_router
 from app.features.auth.router import router as auth_router
-from app.features.blogs.router import router as blogs_router
 from app.features.clock_records.router import router as clock_records_router
 from app.features.departments.router import router as departments_router
 from app.features.employees.router import router as employees_router
@@ -18,8 +17,6 @@ from app.features.users.router import router as users_router
 
 # 顺序即 /docs 里的分组顺序
 ROUTERS = (
-    blogs_router,
-    ai_router,
     users_router,
     auth_router,
     roles_router,
@@ -29,6 +26,7 @@ ROUTERS = (
     clock_records_router,
     leave_router,
     overtime_router,
+    ai_router,
 )
 
 
