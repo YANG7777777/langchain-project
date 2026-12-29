@@ -85,3 +85,9 @@ migrations/backup_*.sql
 
 # 本地 SQLite 数据，勿入库
 *.db
+
+# OpenIDEA
+.openidea
+
+# Ruff cache
+.ruff_cache/
