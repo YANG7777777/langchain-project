@@ -52,7 +52,15 @@ def get_detail(db: Session, employee_id: int):
 def get_basic(db: Session, employee_id: int):
     """只取校验要用的字段，供打卡/请假/加班等其他域判断员工是否存在、在职。"""
     return db.execute(
-        text("SELECT id, name, user_id, status FROM employees WHERE id = :id LIMIT 1"),
+        text(
+            """
+            SELECT e.id, e.name, e.user_id, e.status, u.role AS role_code
+            FROM employees e
+            LEFT JOIN users u ON u.id = e.user_id
+            WHERE e.id = :id
+            LIMIT 1
+            """
+        ),
         {"id": employee_id},
     ).fetchone()
 

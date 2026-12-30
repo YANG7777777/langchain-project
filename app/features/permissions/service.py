@@ -121,9 +121,9 @@ def delete_menu(db: Session, menu_id: int) -> None:
         raise BusinessError(f"该菜单下还有 {children} 个子菜单，请先删除子菜单")
 
     deleted = repo.delete_menu(db, menu_id)
-    db.commit()
     if deleted == 0:
         raise BusinessError("菜单不存在")
+    db.commit()
 
 
 # ---------------------------------------------------------------- 角色授权
@@ -134,6 +134,16 @@ def get_role_menu_tree(db: Session, role_id: int) -> list:
     if not menu_ids:
         return []
     return _build_tree(_load_menu_dict(db), visible_ids=menu_ids)
+
+
+def get_role_menu_tree_for_role_code(db: Session, role_code: Optional[int]) -> list:
+    """普通员工菜单直接按 token 中的角色码读取，不能冒用数据库 user_id。"""
+    if role_code is None:
+        return []
+    role_id = role_repo.get_id_by_code(db, role_code)
+    if role_id is None:
+        return []
+    return get_role_menu_tree(db, role_id)
 
 
 def get_user_menu_tree(db: Session, user_id: int) -> Tuple[list, str]:

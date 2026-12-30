@@ -10,6 +10,9 @@ ROLE_SUPER_ADMIN = 0
 ROLE_ADMIN = 1
 ROLE_EMPLOYEE = 2
 
+# 管理员可处理日常人事/考勤管理；账号与权限体系仅超管可改，避免管理员互相提权。
+ADMIN_ROLES = (ROLE_SUPER_ADMIN, ROLE_ADMIN)
+
 ROLE_MAP = {
     ROLE_SUPER_ADMIN: "超管",
     ROLE_ADMIN: "管理员",

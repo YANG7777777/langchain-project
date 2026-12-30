@@ -1,8 +1,9 @@
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
+from app.core.auth import is_admin, require_admin, require_employee_access
 from app.core.constants import PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX
 from app.core.database import get_db
 from app.core.errors import handle_errors
@@ -20,7 +21,8 @@ router = APIRouter(tags=["Employees"])
 # 获取所有员工（分页 + 按姓名/部门/在职状态/职位/入职日期筛选）
 @router.get("/employees/all")
 @handle_errors("查询员工列表", expose_value_error=True)
-async def employees_all(
+def employees_all(
+    request: Request,
     id: Optional[int] = None,
     user_id: Optional[int] = Query(None, ge=1, description="关联账号 ID（users.id）"),
     name: Optional[str] = None,
@@ -36,6 +38,13 @@ async def employees_all(
     sortOrder: str = Query("asc", pattern="^(asc|desc|ASC|DESC)$"),
     db: Session = Depends(get_db),
 ):
+    current_user = request.state.user
+    if not is_admin(current_user):
+        own_employee_id = current_user.get("employee_id")
+        if own_employee_id is None:
+            return page([], 0, 1, pageSize, "查询员工列表成功")
+        employee_id = own_employee_id
+        user_id = None
     current_page = current or page_
     items, total = service.list_employees(
         db,
@@ -58,49 +67,78 @@ async def employees_all(
 # 获取员工详情
 @router.get("/employees/detail/{id}")
 @handle_errors("查询员工详情")
-async def employees_detail(id: int, db: Session = Depends(get_db)):
+def employees_detail(id: int, request: Request, db: Session = Depends(get_db)):
+    require_employee_access(request.state.user, id)
     return ok(service.get_employee(db, id), "查询员工详情成功")
 
 
 # 获取所有管理员（含超管）
 @router.get("/employees/admins")
 @handle_errors("查询管理员列表")
-async def get_all_admins(db: Session = Depends(get_db)):
-    return ok(service.list_admins(db), "查询管理员列表成功")
+def get_all_admins(request: Request, db: Session = Depends(get_db)):
+    rows = service.list_admins(db)
+    if not is_admin(request.state.user):
+        rows = [
+            {
+                "id": row["id"],
+                "name": row["name"],
+                "role_id": row["role_id"],
+                "role_code": row["role_code"],
+                "role_name": row["role_name"],
+            }
+            for row in rows
+        ]
+    return ok(rows, "查询管理员列表成功")
 
 
 # 新增员工（同时开通登录账号，整个过程在一个事务里）
 @router.post("/employees/add")
 @handle_errors("新增员工", expose_value_error=True)
-async def employees_add(
+def employees_add(
     request: EmployeeAddRequest,
-    creator_id: Optional[int] = None,
+    current_user: dict = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     return ok(
-        service.create_employee(db, request, creator_id), "新增员工成功，已同时开通登录账号"
+        service.create_employee(
+            db, request, current_user["user_id"], current_user["role"]
+        ),
+        "新增员工成功，已同时开通登录账号",
     )
 
 
 # 修改员工
 @router.put("/employees/update/{id}")
 @handle_errors("修改员工", expose_value_error=True)
-async def employees_update(
+def employees_update(
     id: int,
     request: EmployeeUpdateRequest,
-    updater_id: Optional[int] = None,
+    current_user: dict = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    return ok(service.update_employee(db, id, request, updater_id), "修改员工成功")
+    return ok(
+        service.update_employee(
+            db,
+            id,
+            request,
+            current_user["user_id"],
+            current_user["role"],
+            current_user.get("employee_id"),
+        ),
+        "修改员工成功",
+    )
 
 
 # 删除员工：默认软删除（转为离职），hard=true 才物理删除
 @router.delete("/employees/delete/{id}")
 @handle_errors("删除员工")
-async def employees_delete(
+def employees_delete(
     id: int,
     hard: bool = Query(False, description="true 时物理删除，并级联清理打卡/请假/加班记录"),
+    current_user: dict = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    data, message = service.delete_employee(db, id, hard)
+    data, message = service.delete_employee(
+        db, id, hard, current_user["role"], current_user.get("employee_id")
+    )
     return ok(data, message)

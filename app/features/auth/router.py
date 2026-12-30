@@ -13,7 +13,7 @@ router = APIRouter(tags=["Login"])
 
 # 获取RSA公钥
 @router.get("/login/public-key", response_model=dict)
-async def get_rsa_public_key():
+def get_rsa_public_key():
     # 这个接口的返回体是 public_key 而不是 data，所以不走 handle_errors
     try:
         return {
@@ -29,13 +29,13 @@ async def get_rsa_public_key():
 # 用户登录
 @router.post("/login", response_model=UserResponse)
 @handle_errors("登录")
-async def login(request: UserLoginRequest, db: Session = Depends(get_db)):
+def login(request: UserLoginRequest, db: Session = Depends(get_db)):
     return ok(service.login(db, request.username, request.password), "登录成功")
 
 
 # 用户退出登录
 @router.post("/logout")
-async def logout(request: Request):
+def logout(request: Request):
     # Token 是无状态 JWT，服务端没有可失效的会话，这里只是给前端一个清理本地
     # 存储的时机
     return ok(None, "退出登录成功")

@@ -13,6 +13,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
+from app.core.constants import ADMIN_ROLES, ROLE_SUPER_ADMIN
+from app.core.errors import ForbiddenError, raise_forbidden
 from app.core.security import decode_access_token
 
 _bearer = HTTPBearer(auto_error=False)
@@ -29,7 +31,6 @@ PUBLIC_PATHS = {
 # 前缀白名单（Swagger 静态资源等）
 PUBLIC_PREFIXES = ("/docs", "/redoc")
 
-
 def _unauthorized(message: str = "未登录或登录已过期") -> JSONResponse:
     return JSONResponse(
         status_code=401,
@@ -41,10 +42,12 @@ def _user_from_token(token: str) -> Optional[dict]:
     payload = decode_access_token(token)
     if not payload or "user_id" not in payload:
         return None
+    employee_id = payload.get("employee_id")
     return {
         "user_id": int(payload["user_id"]),
         "username": payload.get("sub", ""),
         "role": int(payload["role"]) if payload.get("role") is not None else None,
+        "employee_id": int(employee_id) if employee_id not in (None, "") else None,
     }
 
 
@@ -56,6 +59,13 @@ def parse_bearer_user(authorization: Optional[str]) -> Optional[dict]:
     return _user_from_token(token) if token else None
 
 
+def _user_from_request(request: Request) -> dict:
+    user = getattr(request.state, "user", None)
+    if user is None:
+        raise HTTPException(status_code=401, detail="未登录或登录已过期")
+    return user
+
+
 async def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
 ) -> dict:
@@ -65,6 +75,56 @@ async def get_current_user(
     if user is None:
         raise HTTPException(status_code=401, detail="未登录或登录已过期")
     return user
+
+
+def require_role(*roles: int):
+    """限制接口只允许指定角色访问；全局鉴权中间件已校验 token。"""
+
+    def dependency(request: Request) -> dict:
+        user = _user_from_request(request)
+        if user.get("role") not in roles:
+            raise_forbidden()
+        return user
+
+    return dependency
+
+
+def require_admin(request: Request) -> dict:
+    user = _user_from_request(request)
+    if user.get("role") not in ADMIN_ROLES:
+        raise_forbidden()
+    return user
+
+
+def require_super_admin(request: Request) -> dict:
+    user = _user_from_request(request)
+    if user.get("role") != ROLE_SUPER_ADMIN:
+        raise_forbidden("只有超级管理员可以执行该操作")
+    return user
+
+
+def is_admin(user: Optional[dict]) -> bool:
+    return bool(user and user.get("role") in ADMIN_ROLES)
+
+
+def require_employee_access(current_user: dict, employee_id: int) -> None:
+    """普通员工只能访问自己的员工档案；管理员不受限制。"""
+    if is_admin(current_user):
+        return
+    if current_user.get("employee_id") != employee_id:
+        raise_forbidden("只能查看或操作本人的数据")
+
+
+def scoped_employee_id(current_user: dict, requested_employee_id: Optional[int]) -> Optional[int]:
+    """管理员按传入条件筛选；普通员工强制收敛到自己的员工 id。"""
+    if is_admin(current_user):
+        return requested_employee_id
+    own_id = current_user.get("employee_id")
+    if own_id is None:
+        raise_forbidden("当前账号未关联员工档案")
+    if requested_employee_id is not None and requested_employee_id != own_id:
+        raise_forbidden("只能查看或操作本人的数据")
+    return int(own_id)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):

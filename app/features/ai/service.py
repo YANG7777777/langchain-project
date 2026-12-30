@@ -1,17 +1,27 @@
 """AI 对话业务逻辑：调用大模型并保存问答记录。"""
 
-from typing import AsyncIterator
+import logging
+from typing import AsyncIterator, Optional
 
 from sqlalchemy.orm import Session
 
 from app.features.ai import repository as repo
 from app.features.ai.client import DeepSeekClient
 
-client = DeepSeekClient()
+_client: Optional[DeepSeekClient] = None
+logger = logging.getLogger("app.ai")
+
+
+def _get_client() -> DeepSeekClient:
+    """延迟初始化：未配置 AI 密钥时不能影响 HR 主服务启动。"""
+    global _client
+    if _client is None:
+        _client = DeepSeekClient()
+    return _client
 
 
 async def ask(db: Session, question: str) -> str:
-    answer = await client.query(question)
+    answer = await _get_client().query(question)
     conversation = repo.add(db, question=question, answer=answer)
     db.commit()
     db.refresh(conversation)
@@ -25,10 +35,11 @@ async def ask_stream(db: Session, question: str) -> AsyncIterator[str]:
     """
     full_answer = []
     try:
-        async for chunk in client.query_astream(question):
+        async for chunk in _get_client().query_astream(question):
             full_answer.append(chunk)
             yield chunk
         repo.add(db, question=question, answer="".join(full_answer))
         db.commit()
-    except Exception as e:
-        yield f"\n[Error: {str(e)}]"
+    except Exception as exc:
+        logger.exception("AI 流式对话失败: %s", exc)
+        yield "\n[错误] AI 服务暂时不可用，请稍后重试"

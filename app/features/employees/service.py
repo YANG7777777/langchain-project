@@ -179,11 +179,18 @@ def list_admins(db: Session) -> List[dict]:
     return [_to_dict(r) for r in repo.list_by_roles(db, ROLE_SUPER_ADMIN, ROLE_ADMIN)]
 
 
-def create_employee(db: Session, request: EmployeeAddRequest, creator_id: Optional[int]) -> dict:
+def create_employee(
+    db: Session,
+    request: EmployeeAddRequest,
+    creator_id: Optional[int],
+    actor_role: Optional[int] = None,
+) -> dict:
     """新增员工并开通登录账号，整个过程在一个事务里。"""
     role_code = request.resolved_role_code()
     if role_code is None:
         role_code = ROLE_EMPLOYEE
+    if actor_role == ROLE_ADMIN and role_code != ROLE_EMPLOYEE:
+        raise BusinessError("只有超级管理员可以创建管理员或超级管理员账号")
 
     department_name = _resolve_department(db, request.dept_code)
     _validate_approver(db, request.approver_id, None)
@@ -238,11 +245,20 @@ def create_employee(db: Session, request: EmployeeAddRequest, creator_id: Option
 
 
 def update_employee(
-    db: Session, employee_id: int, request: EmployeeUpdateRequest, updater_id: Optional[int]
+    db: Session,
+    employee_id: int,
+    request: EmployeeUpdateRequest,
+    updater_id: Optional[int],
+    actor_role: Optional[int] = None,
+    actor_employee_id: Optional[int] = None,
 ) -> Optional[dict]:
     existing = repo.get_basic(db, employee_id)
     if existing is None:
         raise BusinessError("员工不存在")
+    if actor_role == ROLE_ADMIN and existing.role_code != ROLE_EMPLOYEE:
+        raise BusinessError("管理员只能维护普通员工档案")
+    if actor_role == ROLE_ADMIN and actor_employee_id == employee_id:
+        raise BusinessError("管理员不能修改自己的档案")
 
     # 只处理请求里显式出现的字段，从而支持把 approver_id 这类字段传 null 清空
     changed = request.changed_fields()
@@ -269,6 +285,8 @@ def update_employee(
         ):
             raise BusinessError(f"邮箱 {new_email} 已被其他登录账号使用")
     _validate_role_code(db, role_code)
+    if actor_role == ROLE_ADMIN and role_code is not None and role_code != ROLE_EMPLOYEE:
+        raise BusinessError("只有超级管理员可以分配管理员或超级管理员角色")
 
     for field in DATE_FIELDS:
         if field in changed:
@@ -310,11 +328,21 @@ def update_employee(
     return _find_employee(db, employee_id)
 
 
-def delete_employee(db: Session, employee_id: int, hard: bool) -> Tuple[dict, str]:
+def delete_employee(
+    db: Session,
+    employee_id: int,
+    hard: bool,
+    actor_role: Optional[int] = None,
+    actor_employee_id: Optional[int] = None,
+) -> Tuple[dict, str]:
     """默认软删除（转为离职），hard 为 True 才物理删除。返回 (数据, 提示文案)。"""
     existing = repo.get_basic(db, employee_id)
     if existing is None:
         raise BusinessError("员工不存在")
+    if actor_role == ROLE_ADMIN and existing.role_code != ROLE_EMPLOYEE:
+        raise BusinessError("管理员只能删除普通员工档案")
+    if actor_role == ROLE_ADMIN and actor_employee_id == employee_id:
+        raise BusinessError("管理员不能删除自己的档案")
 
     subordinates = repo.count_subordinates(db, employee_id)
 

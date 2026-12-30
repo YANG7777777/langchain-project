@@ -1,12 +1,14 @@
 """大模型调用封装（LangChain + OpenAI 兼容接口）。"""
 
+import logging
 from typing import AsyncIterator
 
-from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
 
 from app.core.config import LLM_BASE_URL, LLM_MODEL_NAME, OPENAI_API_KEY
+
+logger = logging.getLogger("app.ai")
 
 SYSTEM_PROMPT = (
     "你是人事考勤系统的 AI 助手，帮助用户理解请假、加班、打卡、"
@@ -24,22 +26,23 @@ class DeepSeekClient:
                 model=LLM_MODEL_NAME,
                 api_key=OPENAI_API_KEY,
                 base_url=LLM_BASE_URL,
+                timeout=30,
+                max_retries=1,
             )
             self.prompt = ChatPromptTemplate.from_messages(
                 [("system", SYSTEM_PROMPT), ("user", "{input}")]
             )
-            self.parser = StrOutputParser()
         except Exception as e:
-            print(f"模型初始化失败: {e}")
+            logger.exception("模型初始化失败: %s", e)
             raise
 
     async def query(self, question: str) -> str:
         try:
             formatted_prompt = self.prompt.invoke({"input": question})
-            model_response = self.model.invoke(formatted_prompt)
-            return self.parser.invoke(model_response)
+            model_response = await self.model.ainvoke(formatted_prompt)
+            return str(model_response.content)
         except Exception as e:
-            print(f"调用失败: {e}")
+            logger.exception("AI 调用失败: %s", e)
             raise
 
     async def query_astream(self, question: str) -> AsyncIterator[str]:
@@ -50,5 +53,5 @@ class DeepSeekClient:
                 if content:
                     yield content
         except Exception as e:
-            print(f"调用失败: {e}")
+            logger.exception("AI 流式调用失败: %s", e)
             raise

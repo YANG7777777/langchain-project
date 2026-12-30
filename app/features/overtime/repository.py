@@ -128,15 +128,15 @@ def insert(
     return result.lastrowid
 
 
-def approve_pending(db: Session, request_id: int, status: int) -> None:
+def approve_pending(db: Session, request_id: int, status: int) -> int:
     """写入审批结果，仅对仍处于待审批的申请生效。"""
-    db.execute(
+    return db.execute(
         text(
             "UPDATE overtime_requests SET status = :status, updated_at = NOW() "
             "WHERE id = :id AND status = :pending"
         ),
         {"status": status, "id": request_id, "pending": APPROVAL_PENDING},
-    )
+    ).rowcount
 
 
 def delete(db: Session, request_id: int) -> int:

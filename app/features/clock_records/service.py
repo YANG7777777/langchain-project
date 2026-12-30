@@ -146,9 +146,9 @@ def update_record(db: Session, record_id: int, request: ClockRecordUpdateRequest
 
 def delete_record(db: Session, record_id: int) -> None:
     deleted = repo.delete(db, record_id)
-    db.commit()
     if deleted == 0:
         raise BusinessError("打卡记录不存在")
+    db.commit()
 
 
 def clock_in(db: Session, employee_id: int) -> datetime:

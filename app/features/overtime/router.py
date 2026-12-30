@@ -1,10 +1,11 @@
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.constants import PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX
 from app.core.database import get_db
+from app.core.auth import is_admin, require_admin, require_employee_access, scoped_employee_id
 from app.core.errors import handle_errors
 from app.core.response import ok, page
 from app.features.overtime import service
@@ -15,7 +16,8 @@ router = APIRouter(tags=["Overtime Requests"])
 
 @router.get("/overtime-requests/all")
 @handle_errors("查询加班申请")
-async def get_all_overtime_requests(
+def get_all_overtime_requests(
+    request: Request,
     id: Optional[int] = None,
     employee_id: Optional[int] = None,
     user_name: Optional[str] = None,
@@ -26,6 +28,8 @@ async def get_all_overtime_requests(
     db: Session = Depends(get_db),
 ):
     """获取所有加班申请（分页 + 查询条件）"""
+    if not is_admin(request.state.user):
+        employee_id = scoped_employee_id(request.state.user, employee_id)
     current_page = current or page_
     items, total = service.list_requests(
         db,
@@ -41,15 +45,24 @@ async def get_all_overtime_requests(
 
 @router.post("/overtime-requests/add")
 @handle_errors("提交加班申请", expose_value_error=True)
-async def add_overtime_request(request: OvertimeRequestCreate, db: Session = Depends(get_db)):
+def add_overtime_request(
+    request: OvertimeRequestCreate,
+    request_ctx: Request,
+    db: Session = Depends(get_db),
+):
     """新增加班申请"""
+    if not is_admin(request_ctx.state.user):
+        require_employee_access(request_ctx.state.user, request.resolved_employee_id())
     return ok({"id": service.submit_request(db, request)}, "加班申请提交成功")
 
 
 @router.put("/overtime-requests/update/{id}")
 @handle_errors("审批加班申请")
-async def update_overtime_request(
-    id: int, request: OvertimeRequestUpdate, db: Session = Depends(get_db)
+def update_overtime_request(
+    id: int,
+    request: OvertimeRequestUpdate,
+    _: dict = Depends(require_admin),
+    db: Session = Depends(get_db),
 ):
     """审批加班申请（1-同意，2-不同意）"""
     message = service.approve_request(db, id, request.status)
@@ -58,18 +71,22 @@ async def update_overtime_request(
 
 @router.delete("/overtime-requests/delete/{id}")
 @handle_errors("删除加班申请")
-async def delete_overtime_request(id: int, db: Session = Depends(get_db)):
+def delete_overtime_request(id: int, request: Request, db: Session = Depends(get_db)):
     """删除加班申请"""
+    item = service.get_request(db, id)
+    require_employee_access(request.state.user, item["employee_id"])
     service.delete_request(db, id)
     return ok({"id": id}, "删除加班申请成功")
 
 
 @router.get("/overtime-requests/{id}")
 @handle_errors("查询加班申请")
-async def get_overtime_request(id: int, db: Session = Depends(get_db)):
+def get_overtime_request(id: int, request: Request, db: Session = Depends(get_db)):
     """获取单个加班申请
 
     注意：这条路由必须放在 /overtime-requests/all 之后注册，否则 "all" 会被
     当成 {id} 匹配掉。
     """
-    return ok(service.get_request(db, id), "查询加班申请成功")
+    item = service.get_request(db, id)
+    require_employee_access(request.state.user, item["employee_id"])
+    return ok(item, "查询加班申请成功")

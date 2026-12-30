@@ -2,16 +2,18 @@
 
 import base64
 import logging
+import os
 from pathlib import Path
 
 import rsa
 
+from app.core.config import APP_ENV
+
 logger = logging.getLogger("app.crypto")
 
-# 密钥文件与本模块同目录，不依赖启动时的工作目录
 _KEY_DIR = Path(__file__).resolve().parent
-PRIVATE_KEY_PATH = _KEY_DIR / "rsa_private_key.pem"
-PUBLIC_KEY_PATH = _KEY_DIR / "rsa_public_key.pem"
+PRIVATE_KEY_PATH = Path(os.getenv("RSA_PRIVATE_KEY_PATH", _KEY_DIR / "rsa_private_key.pem"))
+PUBLIC_KEY_PATH = Path(os.getenv("RSA_PUBLIC_KEY_PATH", _KEY_DIR / "rsa_public_key.pem"))
 
 
 def init_crypto() -> None:
@@ -19,6 +21,10 @@ def init_crypto() -> None:
     if PRIVATE_KEY_PATH.exists() and PUBLIC_KEY_PATH.exists():
         logger.debug("RSA密钥对已存在，跳过生成")
         return
+    if APP_ENV == "production":
+        raise RuntimeError(
+            "生产环境必须通过 RSA_PRIVATE_KEY_PATH / RSA_PUBLIC_KEY_PATH 提供 RSA 密钥文件"
+        )
 
     logger.info("生成RSA密钥对...")
     pubkey, privkey = rsa.newkeys(2048)

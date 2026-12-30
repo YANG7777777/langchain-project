@@ -17,13 +17,13 @@ def login(db: Session, username: str, password: str) -> dict:
     user = user_repo.get_credentials(db, username)
 
     try:
-        password = rsa_decrypt(password)
+        decrypted_password = rsa_decrypt(password)
     except Exception:
-        # 前端未加密时按明文处理（兼容旧调用方）
-        pass
+        # 统一返回登录失败，避免暴露传输格式或用户名是否存在
+        raise BusinessError("用户名或密码错误")
 
     # 用户不存在和密码错误返回同一句文案，避免被用来枚举用户名
-    if user is None or not verify_password(password, user.password):
+    if user is None or not verify_password(decrypted_password, user.password):
         raise BusinessError("用户名或密码错误")
 
     # 关联员工已离职则禁止登录（users 暂无 is_active 列，用员工状态兜底）
@@ -31,9 +31,10 @@ def login(db: Session, username: str, password: str) -> dict:
     if employee is not None and employee.status == EMPLOYEE_RESIGNED:
         raise BusinessError("账号已停用（员工已离职），如需恢复请联系管理员")
 
-    token = create_access_token(
-        data={"sub": user.username, "user_id": str(user.id), "role": str(user.role)}
-    )
+    token_data = {"sub": user.username, "user_id": str(user.id), "role": str(user.role)}
+    if employee is not None:
+        token_data["employee_id"] = str(employee.id)
+    token = create_access_token(data=token_data)
     return {
         "userInfo": {
             "id": user.id,

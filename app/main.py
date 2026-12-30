@@ -1,8 +1,10 @@
 """FastAPI 应用工厂。"""
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from app.core.crypto import init_crypto
+from app.core.errors import ForbiddenError
 from app.core.middleware import add_middlewares
 from app.features.ai.router import router as ai_router
 from app.features.auth.router import router as auth_router
@@ -41,6 +43,14 @@ def create_app() -> FastAPI:
         redoc_url="/redoc",
     )
     add_middlewares(_app)
+
+    @_app.exception_handler(ForbiddenError)
+    async def forbidden_handler(_: Request, exc: ForbiddenError):
+        return JSONResponse(
+            status_code=403,
+            content={"status": "error", "message": str(exc), "data": None},
+        )
+
     for router in ROUTERS:
         _app.include_router(router)
     return _app

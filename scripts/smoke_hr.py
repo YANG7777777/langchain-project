@@ -31,6 +31,7 @@ sys.path.insert(0, ROOT)
 load_dotenv(os.path.join(ROOT, ".env"))
 
 from app.core.security import create_access_token  # noqa: E402
+from app.core.crypto import rsa_encrypt  # noqa: E402
 
 engine = create_engine(os.getenv("DATABASE_URL"), connect_args={"connect_timeout": 5})
 if engine.url.host not in ("localhost", "127.0.0.1", "::1") and os.getenv("SMOKE_ALLOW_REMOTE") != "1":
@@ -41,6 +42,15 @@ client = httpx.Client(
     base_url=BASE, timeout=20, headers={"Authorization": f"Bearer {TOKEN}"}
 )
 RUN_ID = int(time.time())
+manager_client: httpx.Client | None = None
+staff_client: httpx.Client | None = None
+
+
+def token_for(user_id: int, role: int, employee_id: int | None = None) -> str:
+    payload = {"sub": f"smoke-{user_id}", "user_id": str(user_id), "role": str(role)}
+    if employee_id is not None:
+        payload["employee_id"] = str(employee_id)
+    return create_access_token(payload)
 
 passed, failed = 0, 0
 created_employees: list[int] = []
@@ -81,6 +91,7 @@ def unique_email(tag: str) -> str:
 
 
 def main() -> int:
+    global manager_client, staff_client
     section("0. 服务可用性与鉴权")
     try:
         anonymous = httpx.get(f"{BASE}/departments/all", timeout=20)
@@ -160,6 +171,84 @@ def main() -> int:
     check("上级领导人已设置", (staff.get("data") or {}).get("approver_id") == manager_id)
     check("上级领导人姓名已带出", (staff.get("data") or {}).get("approver_name") == "冒烟主管")
     check("默认在职", (staff.get("data") or {}).get("status") == 1)
+
+    employee_email = unique_email("employee")
+    employee = api(
+        "POST",
+        "/employees/add",
+        json={
+            "name": "冒烟普通员工",
+            "email": employee_email,
+            "gender": "女",
+            "phone": "13800138003",
+            "dept_code": dept_code,
+            "position": "专员",
+            "hire_date": "2026-03-02",
+            "salary": 15000,
+            "approver_id": manager_id,
+        },
+    )
+    check("新增普通员工成功", employee.get("status") == "ok", str(employee)[:300])
+    employee_id = (employee.get("data") or {}).get("id")
+    if not employee_id:
+        return 1
+    created_employees.append(employee_id)
+
+    manager_user_id = (manager.get("data") or {}).get("user_id")
+    employee_user_id = (employee.get("data") or {}).get("user_id")
+    manager_client = httpx.Client(
+        base_url=BASE,
+        timeout=20,
+        headers={"Authorization": f"Bearer {token_for(manager_user_id, 1, manager_id)}"},
+    )
+    staff_client = httpx.Client(
+        base_url=BASE,
+        timeout=20,
+        headers={"Authorization": f"Bearer {token_for(employee_user_id, 2, employee_id)}"},
+    )
+
+    section("1.1 角色权限与本人数据隔离")
+    admin_users = manager_client.get("/users/all")
+    check("管理员不能查看账号管理接口（HTTP 403）", admin_users.status_code == 403,
+          str(admin_users.status_code))
+    admin_roles = manager_client.post(
+        "/roles/add", json={"role_name": "无权限角色", "role_code": 99}
+    )
+    check("管理员不能新增角色（HTTP 403）", admin_roles.status_code == 403,
+          str(admin_roles.status_code))
+    admin_permissions = manager_client.post(
+        "/permissions/assign", json={"role_id": 1, "menu_ids": []}
+    )
+    check("管理员不能分配菜单权限（HTTP 403）", admin_permissions.status_code == 403,
+          str(admin_permissions.status_code))
+
+    own_detail = staff_client.get(f"/employees/detail/{employee_id}")
+    check("普通员工可查看本人档案", own_detail.status_code == 200, str(own_detail.status_code))
+    other_detail = staff_client.get(f"/employees/detail/{manager_id}")
+    check("普通员工不能查看他人档案（HTTP 403）", other_detail.status_code == 403,
+          str(other_detail.status_code))
+    own_clock = staff_client.get(f"/clock-records/by-employee/{employee_id}")
+    check("普通员工可查看本人打卡", own_clock.status_code == 200, str(own_clock.status_code))
+    other_clock = staff_client.get(f"/clock-records/by-employee/{manager_id}")
+    check("普通员工不能查看他人打卡（HTTP 403）", other_clock.status_code == 403,
+          str(other_clock.status_code))
+    other_leaves = staff_client.get(
+        "/leave-applications/all", params={"employee_id": manager_id}
+    )
+    check("普通员工不能按他人筛选请假（HTTP 403）", other_leaves.status_code == 403,
+          str(other_leaves.status_code))
+    other_overtime = staff_client.get(
+        "/overtime-requests/all", params={"employee_id": manager_id}
+    )
+    check("普通员工不能按他人筛选加班（HTTP 403）", other_overtime.status_code == 403,
+          str(other_overtime.status_code))
+    admin_add = staff_client.post("/employees/add", json={"name": "越权新增"})
+    check("普通员工不能新增员工（HTTP 403）", admin_add.status_code == 403,
+          str(admin_add.status_code))
+    self_edit = manager_client.put(
+        f"/employees/update/{manager_id}", json={"position": "越权修改"}
+    ).json()
+    check("管理员不能修改自己的档案", self_edit.get("status") == "error", str(self_edit)[:200])
 
     section("2. 事务性：账号与员工同生共死")
     dup = api("POST", "/employees/add", json={"name": "重复邮箱", "email": staff_email})
@@ -318,12 +407,32 @@ def main() -> int:
     check("请假列表兼容 page 字段", "page" in (all_leaves.get("data") or {}))
     check("请假列表也返回 current", "current" in (all_leaves.get("data") or {}))
 
-    approved = api("POST", f"/leave-applications/approve/{leave_id}", json={"status": 1})
-    check("审批通过", approved.get("status") == "ok", str(approved)[:200])
+    staff_approve = staff_client.post(
+        f"/leave-applications/approve/{leave_id}", json={"status": 1}
+    )
+    check("普通员工不能审批请假（HTTP 403）", staff_approve.status_code == 403,
+          str(staff_approve.status_code))
+    wrong_admin = httpx.post(
+        f"{BASE}/leave-applications/approve/{leave_id}",
+        headers={
+            "Authorization": f"Bearer {token_for((staff.get('data') or {}).get('user_id'), 1, staff_id)}"
+        },
+        json={"status": 1},
+        timeout=20,
+    ).json()
+    check("非指定管理员不能审批他人请假", wrong_admin.get("status") == "error",
+          str(wrong_admin)[:200])
+    approved = manager_client.post(
+        f"/leave-applications/approve/{leave_id}", json={"status": 1}
+    )
+    approved_body = approved.json()
+    check("指定审批人审批通过", approved_body.get("status") == "ok", str(approved_body)[:200])
     check("审批人被保留",
           (api("GET", f"/leave-applications/{leave_id}").get("data") or {}).get("approver_id") == manager_id)
 
-    re_approve = api("POST", f"/leave-applications/approve/{leave_id}", json={"status": 2})
+    re_approve = manager_client.post(
+        f"/leave-applications/approve/{leave_id}", json={"status": 2}
+    ).json()
     check("重复审批被拒", re_approve.get("status") == "error", str(re_approve)[:200])
 
     section("9. 加班：申请人校验与审批")
@@ -353,6 +462,11 @@ def main() -> int:
         "start_time": "19:00", "end_time": "22:00"})
     check("同日重复加班被拒", ot_dup.get("status") == "error", str(ot_dup)[:200])
 
+    staff_ot_approve = staff_client.put(
+        f"/overtime-requests/update/{ot_id}", json={"status": 1}
+    )
+    check("普通员工不能审批加班（HTTP 403）", staff_ot_approve.status_code == 403,
+          str(staff_ot_approve.status_code))
     ot_ok = api("PUT", f"/overtime-requests/update/{ot_id}", json={"status": 1})
     check("加班审批通过", ot_ok.get("status") == "ok", str(ot_ok)[:200])
     ot_again = api("PUT", f"/overtime-requests/update/{ot_id}", json={"status": 2})
@@ -465,7 +579,9 @@ def main() -> int:
         print("  SKIP  分配权限（库里没有菜单）")
 
     section("15. 登录")
-    login_bad = api("POST", "/login", json={"username": "no_such_user_xyz", "password": "123456"})
+    login_bad = api(
+        "POST", "/login", json={"username": "no_such_user_xyz", "password": rsa_encrypt("123456")}
+    )
     check("不存在的用户登录失败", login_bad.get("status") == "error")
     check("登录失败不区分用户名/密码错误",
           login_bad.get("message") == "用户名或密码错误", str(login_bad.get("message")))
@@ -474,13 +590,37 @@ def main() -> int:
     # 初始密码是随机生成的，只在新增员工的响应里返回一次
     initial_password = (manager.get("data") or {}).get("initial_password")
     check("返回了初始密码", bool(initial_password))
-    login_ok = api("POST", "/login",
-                   json={"username": manager_username, "password": initial_password or ""})
+    login_plain = api(
+        "POST", "/login", json={"username": manager_username, "password": initial_password or ""}
+    )
+    check("明文密码被拒绝", login_plain.get("status") == "error", str(login_plain)[:200])
+    login_ok = api(
+        "POST",
+        "/login",
+        json={"username": manager_username, "password": rsa_encrypt(initial_password or "")},
+    )
     check("新员工可用初始密码登录", login_ok.get("status") == "ok", str(login_ok)[:200])
     if login_ok.get("status") == "ok":
         check("登录返回 token", bool(login_ok["data"].get("token")))
         check("登录返回角色名", login_ok["data"]["userInfo"]["role_name"] == "管理员",
               str(login_ok["data"]["userInfo"]))
+
+    staff_username = (employee.get("data") or {}).get("username")
+    staff_password = (employee.get("data") or {}).get("initial_password")
+    staff_login = api(
+        "POST",
+        "/login",
+        json={"username": staff_username, "password": rsa_encrypt(staff_password or "")},
+    )
+    check("普通员工可登录", staff_login.get("status") == "ok", str(staff_login)[:200])
+    if staff_login.get("status") == "ok":
+        staff_me = httpx.get(
+            f"{BASE}/employees/detail/{employee_id}",
+            headers={"Authorization": f"Bearer {staff_login['data']['token']}"},
+            timeout=20,
+        )
+        check("登录后的普通员工只能查看本人", staff_me.status_code == 200,
+              str(staff_me.status_code))
 
     return 0
 
@@ -509,5 +649,9 @@ if __name__ == "__main__":
         except Exception as exc:  # 清理失败不掩盖测试结果
             print(f"  清理时出错: {exc}")
         print(f"\n通过 {passed} 项，失败 {failed} 项")
+        if manager_client is not None:
+            manager_client.close()
+        if staff_client is not None:
+            staff_client.close()
         client.close()
     sys.exit(1 if failed else code)

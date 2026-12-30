@@ -104,13 +104,15 @@ def approve_request(db: Session, request_id: int, status: Optional[int]) -> str:
             f"该申请已{APPROVAL_STATUS_MAP.get(existing.status, '处理')}，不能重复审批"
         )
 
-    repo.approve_pending(db, request_id, status)
+    affected = repo.approve_pending(db, request_id, status)
+    if affected == 0:
+        raise BusinessError("加班申请不存在或已被处理")
     db.commit()
     return f"加班申请已{'批准' if status == APPROVAL_APPROVED else '拒绝'}"
 
 
 def delete_request(db: Session, request_id: int) -> None:
     deleted = repo.delete(db, request_id)
-    db.commit()
     if deleted == 0:
         raise BusinessError("加班申请不存在")
+    db.commit()

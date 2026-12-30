@@ -91,8 +91,9 @@ cp .env.example .env
 # JWT_SECRET_KEY 用随机值：python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-`.env`、`app/core/*.pem`、`migrations/backup_*.sql` 都含敏感信息，已被 git 忽略，不要提交。RSA 密钥对缺失时，
-应用启动会自动生成。
+`.env`、`app/core/*.pem`、`migrations/backup_*.sql` 都含敏感信息，已被 git 忽略，不要提交。开发环境在
+RSA 密钥对缺失时会自动生成；生产环境需设置 `APP_ENV=production`，并通过
+`RSA_PRIVATE_KEY_PATH` / `RSA_PUBLIC_KEY_PATH` 显式挂载密钥文件。
 
 以下命令使用项目虚拟环境中的 Alembic。如果已经执行了 `source venv/bin/activate`，也可以把
 `venv/bin/alembic` 简写为 `alembic`。

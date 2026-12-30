@@ -4,13 +4,23 @@ service 层只管抛 ``BusinessError``，不感知 HTTP；各路由不再重复�
 """
 
 from functools import wraps
+from inspect import iscoroutinefunction
 from typing import Callable
 
+from fastapi import HTTPException
 from app.core.response import fail, fail_internal
 
 
 class BusinessError(Exception):
     """业务错误：文案会原样展示给用户。"""
+
+
+class ForbiddenError(Exception):
+    """权限不足；由全局处理器保持 HTTP 403，不沿用业务错误的 HTTP 200。"""
+
+
+def raise_forbidden(message: str = "没有权限执行该操作") -> None:
+    raise ForbiddenError(message)
 
 
 def handle_errors(action: str, *, expose_value_error: bool = False) -> Callable:
@@ -26,20 +36,36 @@ def handle_errors(action: str, *, expose_value_error: bool = False) -> Callable:
     """
 
     def decorator(func: Callable) -> Callable:
+        def handle_exception(exc: Exception, db, action: str):
+            if db is not None:
+                db.rollback()
+            if isinstance(exc, (HTTPException, ForbiddenError)):
+                raise exc
+            if isinstance(exc, BusinessError) or (
+                expose_value_error and isinstance(exc, ValueError)
+            ):
+                return fail(str(exc))
+            return fail_internal(exc, action)
+
+        if iscoroutinefunction(func):
+            @wraps(func)
+            async def async_wrapper(*args, **kwargs):
+                db = kwargs.get("db")
+                try:
+                    return await func(*args, **kwargs)
+                except Exception as exc:
+                    return handle_exception(exc, db, action)
+
+            return async_wrapper
+
         @wraps(func)
-        async def wrapper(*args, **kwargs):
+        def sync_wrapper(*args, **kwargs):
             db = kwargs.get("db")
             try:
-                return await func(*args, **kwargs)
+                return func(*args, **kwargs)
             except Exception as exc:
-                if db is not None:
-                    db.rollback()
-                if isinstance(exc, BusinessError) or (
-                    expose_value_error and isinstance(exc, ValueError)
-                ):
-                    return fail(str(exc))
-                return fail_internal(exc, action)
+                return handle_exception(exc, db, action)
 
-        return wrapper
+        return sync_wrapper
 
     return decorator

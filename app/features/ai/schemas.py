@@ -6,5 +6,5 @@ class chatResponse(BaseModel):
 
 
 class chatRequest(BaseModel):
-    question: str = Field(..., min_length=1, description="用户问题")
+    question: str = Field(..., min_length=1, max_length=4000, description="用户问题")
     stream: bool = Field(False, description="是否流式返回")
