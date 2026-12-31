@@ -14,7 +14,14 @@
 跑起来后看 Swagger，比干读路由文件更直观：
 
 ```bash
+# 1. 用项目 venv 的 Python 调用（最稳妥，推荐）
+./venv/bin/python -m uvicorn main:app --reload --port 8000
+
+# 2. 先激活 venv，再直接输 uvicorn
+source venv/bin/activate
 uvicorn main:app --reload --port 8000
+
+
 # 打开 http://localhost:8000/docs
 ```
 

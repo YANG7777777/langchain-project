@@ -16,6 +16,7 @@ from app.features.overtime.router import router as overtime_router
 from app.features.permissions.router import router as permissions_router
 from app.features.roles.router import router as roles_router
 from app.features.users.router import router as users_router
+from app.features.websocket.router import router as websocket_router
 
 # 顺序即 /docs 里的分组顺序
 ROUTERS = (
@@ -29,6 +30,7 @@ ROUTERS = (
     leave_router,
     overtime_router,
     ai_router,
+    websocket_router
 )
 
 
@@ -36,9 +38,9 @@ def create_app() -> FastAPI:
     init_crypto()
 
     _app = FastAPI(
-        description="HR 人事考勤 API，附带 LangChain 对话能力",
+        description="考勤 API，附带 LangChain 对话能力",
         version="0.1.0",
-        title="HR API",
+        title="ADMIN API",
         docs_url="/docs",
         redoc_url="/redoc",
     )

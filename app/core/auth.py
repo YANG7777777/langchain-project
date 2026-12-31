@@ -38,17 +38,26 @@ def _unauthorized(message: str = "未登录或登录已过期") -> JSONResponse:
     )
 
 
-def _user_from_token(token: str) -> Optional[dict]:
+def parse_token_user(token: Optional[str]) -> Optional[dict]:
+    """从 JWT 中解析当前用户；无效或过期返回 None。"""
+    if not token:
+        return None
+
     payload = decode_access_token(token)
     if not payload or "user_id" not in payload:
         return None
-    employee_id = payload.get("employee_id")
-    return {
-        "user_id": int(payload["user_id"]),
-        "username": payload.get("sub", ""),
-        "role": int(payload["role"]) if payload.get("role") is not None else None,
-        "employee_id": int(employee_id) if employee_id not in (None, "") else None,
-    }
+
+    try:
+        employee_id = payload.get("employee_id")
+        parsed_employee_id = int(employee_id) if employee_id else None
+        return {
+            "user_id": int(payload["user_id"]),
+            "username": payload.get("sub", ""),
+            "role": int(payload["role"]) if payload.get("role") is not None else None,
+            "employee_id": parsed_employee_id,
+        }
+    except (TypeError, ValueError):
+        return None
 
 
 def parse_bearer_user(authorization: Optional[str]) -> Optional[dict]:
@@ -56,7 +65,7 @@ def parse_bearer_user(authorization: Optional[str]) -> Optional[dict]:
     if not authorization or not authorization.startswith("Bearer "):
         return None
     token = authorization[7:].strip()
-    return _user_from_token(token) if token else None
+    return parse_token_user(token)
 
 
 def _user_from_request(request: Request) -> dict:
@@ -71,7 +80,7 @@ async def get_current_user(
 ) -> dict:
     """路由级依赖：要求有效 JWT。"""
     token = credentials.credentials if credentials else None
-    user = _user_from_token(token) if token else None
+    user = parse_token_user(token)
     if user is None:
         raise HTTPException(status_code=401, detail="未登录或登录已过期")
     return user
@@ -120,11 +129,11 @@ def scoped_employee_id(current_user: dict, requested_employee_id: Optional[int])
     if is_admin(current_user):
         return requested_employee_id
     own_id = current_user.get("employee_id")
-    if own_id is None:
+    if not isinstance(own_id, int):
         raise_forbidden("当前账号未关联员工档案")
     if requested_employee_id is not None and requested_employee_id != own_id:
         raise_forbidden("只能查看或操作本人的数据")
-    return int(own_id)
+    return own_id
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
